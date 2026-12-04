@@ -1,11 +1,11 @@
 {
-  "version": "1.2.21",
-  "versionCode": 24,
+  "version": "1.2.22",
+  "versionCode": 25,
   "minSupportedVersion": "1.0.0",
-  "apkUrl": "https://github.com/wmoura0/player-tv-download/releases/download/v1.2.21/JessFlix-v1.2.21.apk",
-  "fileSize": 60233045,
-  "sha256": "e940b6d8f790de4dbecfee66b8736fb83c5284676658cd5524fcdfd6bfbb68c3",
-  "releaseNotes": "• Navegação D-pad em TV ao vivo, Filmes e Séries: Corrige o travamento de foco na barra lateral ao voltar das categorias à esquerda para os itens à direita, mesmo após rolar listas/grades ou alternar entre categorias.\n• Reentrada na Categoria Atual e Scroll Automático: Pressionar OK ou Direita na categoria ativa retorna o foco imediatamente ao primeiro item visível à direita e reseta corretamente a rolagem de canais e catálogos.\n• Proteção de Clique na TV ao vivo: Evita a reprodução acidental do primeiro canal ao soltar o botão OK logo após confirmar uma categoria.",
-  "publishedAt": "2026-11-27T00:02:54.000Z",
+  "apkUrl": "https://github.com/wmoura0/player-tv-download/releases/download/v1.2.22/JessFlix-v1.2.22.apk",
+  "fileSize": 60184065,
+  "sha256": "7a9eb49ce061de66b88ca7f19f2540e63fb78112e4e40b70c5c635bed255322a",
+  "releaseNotes": "• Tela cheia direta pelo mini player da TV ao vivo: mesmo vendo o EPG de outro canal na lista, pressionar Direita move o foco para o mini player e OK abre imediatamente o canal em reprodução em tela cheia; Esquerda retorna ao canal focado na lista (Xtream e M3U).\n• Melhorias gerais de estabilidade e navegação D-pad: transição contínua entre episódios em Séries, foco automático no programa NO AR ao abrir o EPG, gerenciamento confiável de avisos na tela e ajustes de navegação em Favoritos, Busca Global, Configurações, Login e diálogo OTA.",
+  "publishedAt": "2026-12-04T23:53:15.000Z",
   "mandatory": false
 }
