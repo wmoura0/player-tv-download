@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/favorite_item.dart';
 import '../models/xtream_catalog.dart';
 import '../models/xtream_vod_info.dart';
+import '../services/app_toast_service.dart';
 import '../services/cloud_progress_sync_service.dart';
 import '../services/favorites_service.dart';
 import '../services/playback_progress_service.dart';
@@ -31,9 +32,11 @@ class VodDetailScreen extends StatefulWidget {
 
 class _VodDetailScreenState extends State<VodDetailScreen> {
   final PlaybackProgressService _progressService = PlaybackProgressService();
+  final FocusNode _primaryButtonFocusNode = FocusNode(debugLabel: 'VodPrimaryButton');
   PlaybackProgress? _savedProgress;
   XtreamVodInfo? _detailedInfo;
   bool _isFavorite = false;
+  bool _isStartingPlayback = false;
 
   @override
   void initState() {
@@ -52,7 +55,9 @@ class _VodDetailScreenState extends State<VodDetailScreen> {
 
   @override
   void dispose() {
+    AppToastService.instance.dismiss();
     FavoritesService.instance.removeListener(_onFavoritesChanged);
+    _primaryButtonFocusNode.dispose();
     super.dispose();
   }
 
@@ -76,17 +81,12 @@ class _VodDetailScreenState extends State<VodDetailScreen> {
     final isFav = await FavoritesService.instance.toggleFavorite(item);
     if (mounted) {
       setState(() => _isFavorite = isFav);
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            isFav ? 'Filme adicionado aos favoritos' : 'Filme removido dos favoritos',
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-          duration: const Duration(seconds: 2),
-          backgroundColor: isFav ? const Color(0xFF00E5FF) : const Color(0xFF37474F),
-          behavior: SnackBarBehavior.floating,
-        ),
+      AppToastService.instance.show(
+        context,
+        message: isFav ? 'Filme adicionado aos favoritos' : 'Filme removido dos favoritos',
+        duration: const Duration(seconds: 2),
+        icon: isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+        accentColor: isFav ? AppColors.focusCyan : AppColors.textSecondary,
       );
     }
   }
@@ -123,42 +123,57 @@ class _VodDetailScreenState extends State<VodDetailScreen> {
   }
 
   void _startPlayback({required bool fromBeginning}) async {
-    final resolvedExt = _detailedInfo?.containerExtension ?? widget.movie.containerExtension;
-    final streamUrls = widget.catalogService.buildVodStreamUrlsById(
-      widget.movie.streamId,
-      extension: resolvedExt,
-      directSource: widget.movie.directSource,
-    );
-
-    if (fromBeginning && _savedProgress != null) {
-      await _progressService.clearProgress(
-        accountKey: widget.accountKey,
-        streamId: widget.movie.streamId,
+    if (_isStartingPlayback) return;
+    _isStartingPlayback = true;
+    try {
+      final resolvedExt = _detailedInfo?.containerExtension ?? widget.movie.containerExtension;
+      final streamUrls = widget.catalogService.buildVodStreamUrlsById(
+        widget.movie.streamId,
+        extension: resolvedExt,
+        directSource: widget.movie.directSource,
       );
-    }
 
-    if (!mounted) return;
-
-    final initialPos = fromBeginning ? Duration.zero : _savedProgress?.position;
-    final effectiveMovie = (resolvedExt != null && resolvedExt.trim().isNotEmpty)
-        ? widget.movie.copyWith(containerExtension: resolvedExt.trim())
-        : widget.movie;
-
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => VodPlayerScreen(
-          movie: effectiveMovie,
-          streamUrls: streamUrls,
+      if (fromBeginning && _savedProgress != null) {
+        await _progressService.clearProgress(
           accountKey: widget.accountKey,
-          initialPosition: initialPos,
-          catalogService: widget.catalogService,
-        ),
-      ),
-    );
+          streamId: widget.movie.streamId,
+        );
+      }
 
-    if (mounted) {
-      DeviceUtils.restoreOrientation();
-      _loadDetailsAndProgress();
+      if (!mounted) return;
+
+      final initialPos = fromBeginning ? Duration.zero : _savedProgress?.position;
+      final effectiveMovie = (resolvedExt != null && resolvedExt.trim().isNotEmpty)
+          ? widget.movie.copyWith(containerExtension: resolvedExt.trim())
+          : widget.movie;
+
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => VodPlayerScreen(
+            movie: effectiveMovie,
+            streamUrls: streamUrls,
+            accountKey: widget.accountKey,
+            initialPosition: initialPos,
+            catalogService: widget.catalogService,
+          ),
+        ),
+      );
+
+      if (mounted) {
+        DeviceUtils.restoreOrientation();
+        await _loadDetailsAndProgress();
+        if (mounted && _primaryButtonFocusNode.canRequestFocus) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _primaryButtonFocusNode.canRequestFocus) {
+              _primaryButtonFocusNode.requestFocus();
+            }
+          });
+        }
+      }
+    } finally {
+      if (mounted) {
+        _isStartingPlayback = false;
+      }
     }
   }
 
@@ -448,6 +463,7 @@ class _VodDetailScreenState extends State<VodDetailScreen> {
           // Botão Primário Silo: Continuar de onde parou
           _VodSiloPrimaryButton(
             label: 'Continuar de onde parou ($posStr)',
+            focusNode: _primaryButtonFocusNode,
             autofocus: true,
             onTap: () => _startPlayback(fromBeginning: false),
           ),
@@ -476,6 +492,7 @@ class _VodDetailScreenState extends State<VodDetailScreen> {
         // Botão Primário Silo: Assistir filme
         _VodSiloPrimaryButton(
           label: 'Assistir filme',
+          focusNode: _primaryButtonFocusNode,
           autofocus: true,
           onTap: () => _startPlayback(fromBeginning: true),
         ),
@@ -567,11 +584,13 @@ class _VodBackButtonPillState extends State<_VodBackButtonPill> {
 class _VodSiloPrimaryButton extends StatefulWidget {
   final String label;
   final VoidCallback onTap;
+  final FocusNode? focusNode;
   final bool autofocus;
 
   const _VodSiloPrimaryButton({
     required this.label,
     required this.onTap,
+    this.focusNode,
     this.autofocus = true,
   });
 
@@ -585,6 +604,7 @@ class _VodSiloPrimaryButtonState extends State<_VodSiloPrimaryButton> {
   @override
   Widget build(BuildContext context) {
     return FocusableActionDetector(
+      focusNode: widget.focusNode,
       autofocus: widget.autofocus,
       shortcuts: DeviceUtils.dpadSelectShortcuts,
       onShowFocusHighlight: (v) => setState(() => _isFocused = v),

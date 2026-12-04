@@ -37,6 +37,7 @@ class EpgGuideDialog extends StatefulWidget {
 }
 
 class _EpgGuideDialogState extends State<EpgGuideDialog> {
+  final ScrollController _scrollController = ScrollController();
   Timer? _refreshTimer;
 
   @override
@@ -46,11 +47,25 @@ class _EpgGuideDialogState extends State<EpgGuideDialog> {
     _refreshTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (mounted) setState(() {});
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final programs = widget.schedule?.programs ?? [];
+      final current = widget.schedule?.currentProgram;
+      final currentIdx = programs.indexWhere((p) => p == current || p.isAiringAt());
+      if (currentIdx > 0) {
+        final targetOffset = (currentIdx * 74.0 - 120.0).clamp(
+          0.0,
+          _scrollController.position.maxScrollExtent,
+        );
+        _scrollController.jumpTo(targetOffset);
+      }
+    });
   }
 
   @override
   void dispose() {
     _refreshTimer?.cancel();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -59,6 +74,8 @@ class _EpgGuideDialogState extends State<EpgGuideDialog> {
     const accent = Color(0xFF00E5FF);
     final programs = widget.schedule?.programs ?? [];
     final current = widget.schedule?.currentProgram;
+    final currentIdx = programs.indexWhere((p) => p == current || p.isAiringAt());
+    final targetFocusIdx = currentIdx >= 0 ? currentIdx : 0;
 
     return Dialog(
       backgroundColor: const Color(0xFF0C1220),
@@ -115,6 +132,7 @@ class _EpgGuideDialogState extends State<EpgGuideDialog> {
                     ),
                   ),
                   IconButton(
+                    autofocus: programs.isEmpty,
                     tooltip: 'Fechar',
                     icon: const Icon(Icons.close_rounded, color: Color(0xFF94A3B8)),
                     onPressed: () => Navigator.of(context).pop(),
@@ -158,6 +176,7 @@ class _EpgGuideDialogState extends State<EpgGuideDialog> {
                       ),
                     )
                   : ListView.separated(
+                      controller: _scrollController,
                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                       itemCount: programs.length,
                       separatorBuilder: (_, index) => const SizedBox(height: 6),
@@ -171,7 +190,7 @@ class _EpgGuideDialogState extends State<EpgGuideDialog> {
                           isNowPlaying: isNow,
                           progress: progress,
                           accentColor: accent,
-                          autofocus: isNow || i == 0,
+                          autofocus: i == targetFocusIdx,
                         );
                       },
                     ),

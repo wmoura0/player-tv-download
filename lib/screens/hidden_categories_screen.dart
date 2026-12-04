@@ -1,4 +1,5 @@
 ﻿import 'package:flutter/material.dart';
+import '../services/app_toast_service.dart';
 import '../services/hidden_categories_service.dart';
 import '../theme/app_colors.dart';
 import '../utils/device_utils.dart';
@@ -57,6 +58,7 @@ class _HiddenCategoriesScreenState extends State<HiddenCategoriesScreen> {
 
   @override
   void dispose() {
+    AppToastService.instance.dismiss();
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -107,13 +109,11 @@ class _HiddenCategoriesScreenState extends State<HiddenCategoriesScreen> {
       await HiddenCategoriesService.instance.restoreAll(widget.scopeKey);
       if (mounted) {
         setState(() {});
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Todas as categorias foram restauradas como visíveis.'),
-            backgroundColor: Color(0xFF0E1424),
-            duration: Duration(seconds: 2),
-            behavior: SnackBarBehavior.floating,
-          ),
+        AppToastService.instance.show(
+          context,
+          message: 'Todas as categorias foram restauradas como visíveis.',
+          duration: const Duration(seconds: 2),
+          icon: Icons.visibility_rounded,
         );
       }
     }
@@ -175,7 +175,8 @@ class _HiddenCategoriesScreenState extends State<HiddenCategoriesScreen> {
             ),
         ],
       ),
-      body: Column(
+      body: SafeArea(
+        child: Column(
         children: [
           // Banner informativo e estatísticas
           Container(
@@ -265,14 +266,25 @@ class _HiddenCategoriesScreenState extends State<HiddenCategoriesScreen> {
                         item: cat,
                         isHidden: isHidden,
                         onToggle: () async {
-                          // Alterna tanto por ID quanto por nome para compatibilidade
-                          await HiddenCategoriesService.instance.toggleHidden(widget.scopeKey, cat.id);
+                          final shouldHide = !isHidden;
+                          await HiddenCategoriesService.instance.setHidden(
+                            widget.scopeKey,
+                            cat.id,
+                            shouldHide,
+                          );
                           if (cat.name != cat.id) {
-                            if (isHidden) {
-                              await HiddenCategoriesService.instance.setHidden(widget.scopeKey, cat.name, false);
-                            } else {
-                              await HiddenCategoriesService.instance.setHidden(widget.scopeKey, cat.name, true);
-                            }
+                            await HiddenCategoriesService.instance.setHidden(
+                              widget.scopeKey,
+                              cat.name,
+                              shouldHide,
+                            );
+                          }
+                          if (!shouldHide && cat.name.trim() != cat.name) {
+                            await HiddenCategoriesService.instance.setHidden(
+                              widget.scopeKey,
+                              cat.name.trim(),
+                              false,
+                            );
                           }
                           if (mounted) {
                             setState(() {});
@@ -283,6 +295,7 @@ class _HiddenCategoriesScreenState extends State<HiddenCategoriesScreen> {
                   ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -338,6 +351,7 @@ class _CategoryHideTileState extends State<_CategoryHideTile> {
           child: Material(
             color: Colors.transparent,
             child: InkWell(
+              canRequestFocus: false,
               onTap: widget.onToggle,
               borderRadius: BorderRadius.circular(10),
               child: Padding(

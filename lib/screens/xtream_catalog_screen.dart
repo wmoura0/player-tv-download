@@ -6,6 +6,7 @@ import '../models/epg_program.dart';
 import '../models/favorite_item.dart';
 import '../models/live_mini_channel.dart';
 import '../models/xtream_catalog.dart';
+import '../services/app_toast_service.dart';
 import '../services/epg_service.dart';
 import '../services/favorites_service.dart';
 import '../services/hidden_categories_service.dart';
@@ -180,6 +181,9 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
   final ScrollController _gridScrollController = ScrollController();
   final FocusNode _firstContentFocusNode =
       FocusNode(debugLabel: 'CatalogFirstItemFocus');
+  final FocusNode _miniPlayerFocusNode =
+      FocusNode(debugLabel: 'LiveMiniPlayerFocus');
+  FocusNode? _lastFocusedLiveChannelNode;
 
   XtreamCatalogService? _service;
   bool _isInitLoading = true;
@@ -341,6 +345,7 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
 
   @override
   void dispose() {
+    AppToastService.instance.dismiss();
     _connectionGeneration++;
     _seriesSearchGeneration++;
     _seriesSearchDebounce?.cancel();
@@ -357,6 +362,8 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     _searchController.dispose();
     _channelScrollController.dispose();
     _gridScrollController.dispose();
+    _lastFocusedLiveChannelNode = null;
+    _miniPlayerFocusNode.dispose();
     _firstContentFocusNode.dispose();
     _gridContainerFocusNode.dispose();
     _playerController?.removeListener(_onPlayerStateChanged);
@@ -678,27 +685,12 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     if (_currentType != XtreamCatalogType.live && categoryId == 'all' && mounted) {
       final hasCache = _service?.hasLoadedCacheFor(typeKey) ?? false;
       if (!hasCache) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                const Icon(
-                  Icons.info_outline,
-                  size: 18,
-                  color: Colors.white,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Carregando todo o acervo de $_title em segundo plano. Para melhor fluidez, navegue pelas categorias.',
-                  ),
-                ),
-              ],
-            ),
-            backgroundColor: const Color(0xFF1E88E5),
-            duration: const Duration(seconds: 4),
-          ),
+        AppToastService.instance.show(
+          context,
+          message:
+              'Carregando todo o acervo de $_title em segundo plano. Para melhor fluidez, navegue pelas categorias.',
+          duration: const Duration(seconds: 4),
+          icon: Icons.info_outline_rounded,
         );
       }
     }
@@ -956,6 +948,10 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     FocusNode? fallbackNode;
 
     for (final node in _gridContainerFocusNode.traversalDescendants) {
+      if (node == _miniPlayerFocusNode ||
+          node.ancestors.contains(_miniPlayerFocusNode)) {
+        continue;
+      }
       if (!_isFocusableNodeActive(node)) continue;
       fallbackNode ??= node;
       final ro = node.context!.findRenderObject();
@@ -992,13 +988,42 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
       return;
     }
     _resetContentScrollToTop();
-    _resetContentScrollToTop();
     if (retries > 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _focusContentGridFirstItem(retries: retries - 1);
       });
     }
+  }
+
+  void _openMiniPlayerFullscreen() {
+    if (!mounted || _activeLiveStream == null) return;
+    if (!_isFullscreen) {
+      _toggleFullscreen();
+    }
+  }
+
+  void _focusMiniPlayer() {
+    if (!mounted || _activeLiveStream == null) return;
+    final current = FocusManager.instance.primaryFocus;
+    if (current != null &&
+        current != _miniPlayerFocusNode &&
+        !_miniPlayerFocusNode.descendants.contains(current)) {
+      _lastFocusedLiveChannelNode = current;
+    }
+    if (_isFocusableNodeActive(_miniPlayerFocusNode)) {
+      _miniPlayerFocusNode.requestFocus();
+    }
+  }
+
+  void _returnFocusFromMiniPlayer() {
+    if (!mounted) return;
+    final saved = _lastFocusedLiveChannelNode;
+    if (saved != null && _isFocusableNodeActive(saved)) {
+      saved.requestFocus();
+      return;
+    }
+    _focusContentGridFirstItem();
   }
 
   void _focusSelectedSidebarCategory() {
@@ -1141,28 +1166,12 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     );
     await FavoritesService.instance.toggleFavorite(item);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).clearSnackBars();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-        backgroundColor: const Color(0xFF14243B),
-        content: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              !wasFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-              color: !wasFav ? const Color(0xFFEF5350) : const Color(0xFF8A99AD),
-              size: 18,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              !wasFav ? 'Adicionado aos favoritos' : 'Removido dos favoritos',
-              style: const TextStyle(color: Colors.white, fontSize: 13),
-            ),
-          ],
-        ),
-      ),
+    AppToastService.instance.show(
+      context,
+      message: !wasFav ? 'Adicionado aos favoritos' : 'Removido dos favoritos',
+      duration: const Duration(seconds: 2),
+      icon: !wasFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+      accentColor: !wasFav ? const Color(0xFFEF5350) : AppColors.focusCyan,
     );
   }
 
@@ -1462,19 +1471,26 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
 
   void _restoreActiveChannelVisibility() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _activeLiveStream == null) return;
-      final items = _filteredItems;
-      final idx = items.indexWhere((it) => it is XtreamLiveStream && it.streamId == _activeLiveStream!.streamId);
-      if (idx >= 0 && _channelScrollController.hasClients) {
-        final targetOffset = (idx * 78.0 - 80.0).clamp(
-          0.0,
-          _channelScrollController.position.maxScrollExtent,
+      if (!mounted) return;
+      if (_activeLiveStream != null) {
+        final items = _filteredItems;
+        final idx = items.indexWhere(
+          (it) => it is XtreamLiveStream && it.streamId == _activeLiveStream!.streamId,
         );
-        _channelScrollController.animateTo(
-          targetOffset,
-          duration: const Duration(milliseconds: 300),
-          curve: Curves.easeOutCubic,
-        );
+        if (idx >= 0 && _channelScrollController.hasClients) {
+          final targetOffset = (idx * 78.0 - 80.0).clamp(
+            0.0,
+            _channelScrollController.position.maxScrollExtent,
+          );
+          _channelScrollController.animateTo(
+            targetOffset,
+            duration: const Duration(milliseconds: 300),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      }
+      if (!_isFullscreen) {
+        _returnFocusFromMiniPlayer();
       }
     });
   }
@@ -1532,7 +1548,10 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
   }
 
   Future<void> _closeMiniPlayer() async {
+    final hadMiniFocus =
+        _miniPlayerFocusNode.hasFocus || _miniPlayerFocusNode.hasPrimaryFocus;
     _stabilityManager.setUserPaused(false);
+    _stabilityManager.pauseMonitoring();
     DeviceUtils.setPipState(enabled: false);
     DeviceUtils.updateScreenKeepAlive(shouldKeepOn: false, immediate: true);
     _stabilityManager.clearOpenWatchdog();
@@ -1544,6 +1563,8 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     await oldController?.dispose();
 
     if (mounted) {
+      final savedChannelFocus = _lastFocusedLiveChannelNode;
+      _lastFocusedLiveChannelNode = null;
       setState(() {
         _activeLiveStream = null;
         _activeSchedule = null;
@@ -1553,6 +1574,17 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
         _isPlayerBuffering = false;
       });
       DeviceUtils.restoreOrientation();
+      if (hadMiniFocus) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          if (savedChannelFocus != null &&
+              _isFocusableNodeActive(savedChannelFocus)) {
+            savedChannelFocus.requestFocus();
+          } else {
+            _focusContentGridFirstItem();
+          }
+        });
+      }
     }
   }
 
@@ -1653,21 +1685,12 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
         ? item.name
         : item.toString();
 
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'A reprodução de "$name" será disponibilizada na próxima etapa.',
-          style: const TextStyle(color: Colors.white),
-        ),
-        backgroundColor: const Color(0xFF162032),
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8),
-          side: BorderSide(color: _accentColor, width: 1),
-        ),
-      ),
+    AppToastService.instance.show(
+      context,
+      message: 'A reprodução de "$name" será disponibilizada na próxima etapa.',
+      duration: const Duration(seconds: 2),
+      icon: Icons.info_outline_rounded,
+      accentColor: _accentColor,
     );
   }
 
@@ -1704,6 +1727,10 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
 
         // Se estiver em tela cheia de TV ao vivo:
         if (_isFullscreen && _currentType == XtreamCatalogType.live && _activeLiveStream != null) {
+          if (_livePlayerKey.currentState?.isMiniGuideOpen ?? false) {
+            _livePlayerKey.currentState?.closeMiniGuide();
+            return;
+          }
           // Primeiro toque em Voltar com controles visíveis fecha apenas os controles
           if (_livePlayerKey.currentState?.isControlsVisible ?? false) {
             _livePlayerKey.currentState?.hideControls();
@@ -1818,14 +1845,8 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
                   children: [
                     if (showMini)
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(10),
-                          child: AspectRatio(
-                            aspectRatio: 16 / 9,
-                            child: _buildMiniPlayerWidget(),
-                          ),
-                        ),
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                        child: _buildInteractiveMiniPlayer(),
                       ),
                     Expanded(child: _buildMainContent()),
                   ],
@@ -1860,6 +1881,7 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
                                 if (hadSearch) {
                                   _searchController.clear();
                                 }
+                                _lastFocusedLiveChannelNode = null;
                                 _resetContentScrollToTop();
                                 setState(() {
                                   _searchQuery = '';
@@ -1944,7 +1966,8 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
       fitMode: _fitMode,
       onFitModeChanged: (mode) => setState(() => _fitMode = mode),
       onTogglePlayPause: _togglePlayPause,
-      onToggleFullscreen: _toggleFullscreen,
+      onToggleFullscreen: () =>
+          _isFullscreen ? _handleBackFromFullscreen() : _toggleFullscreen(),
       onClose: isFullscreen ? null : _closeMiniPlayer,
       onRetry: _retryPlayback,
       onPreviousChannel: _playPreviousChannel,
@@ -1995,6 +2018,20 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
   }
 
   Widget _buildMiniPlayerWidget() => _buildLivePlayerWidget(isFullscreen: false);
+
+  Widget _buildInteractiveMiniPlayer() {
+    final active = _activeLiveStream;
+    if (active == null) return _buildLivePlaceholderPlayer();
+    return LiveMiniPlayerFrame(
+      focusNode: _miniPlayerFocusNode,
+      channelName: active.name,
+      hasError: _playerError != null && !_isPlayerLoading,
+      onOpenFullscreen: _openMiniPlayerFullscreen,
+      onMoveLeft: _returnFocusFromMiniPlayer,
+      onTogglePlayPause: _togglePlayPause,
+      child: _buildMiniPlayerWidget(),
+    );
+  }
 
   Widget _buildLiveCategoryHeader() {
     final catName = _selectedCategoryId == 'all'
@@ -2095,6 +2132,7 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
             autofocus: false,
             focusNode: index == 0 ? _firstContentFocusNode : null,
             onMoveLeft: _focusSelectedSidebarCategory,
+            onMoveRight: _activeLiveStream != null ? _focusMiniPlayer : null,
             isFavorite: isFav,
             onFocus: () => _onChannelFocusChanged(item),
             onToggleFavorite: () => _toggleLiveFavorite(item),
@@ -2116,18 +2154,18 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 1. Mini-player 16:9
+          // 1. Mini-player 16:9 + barra de abertura direta em tela cheia
           Padding(
-            padding: const EdgeInsets.all(12.0),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: AspectRatio(
-                aspectRatio: 16 / 9,
-                child: _activeLiveStream != null
-                    ? _buildMiniPlayerWidget()
-                    : _buildLivePlaceholderPlayer(),
-              ),
-            ),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+            child: _activeLiveStream != null
+                ? _buildInteractiveMiniPlayer()
+                : ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: AspectRatio(
+                      aspectRatio: 16 / 9,
+                      child: _buildLivePlaceholderPlayer(),
+                    ),
+                  ),
           ),
           // 2. Grade EPG diretamente abaixo do mini player (sem card intermediário)
           Expanded(
@@ -2447,6 +2485,7 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
                     isPlaying: _activeLiveStream?.streamId == item.streamId,
                     focusNode: index == 0 ? _firstContentFocusNode : null,
                     onMoveLeft: _focusSelectedSidebarCategory,
+                    onMoveRight: _activeLiveStream != null ? _focusMiniPlayer : null,
                     isFavorite: isFav,
                     onFocus: () => _onChannelFocusChanged(item),
                     onToggleFavorite: () => _toggleLiveFavorite(item),
@@ -2643,6 +2682,7 @@ class _LiveChannelCard extends StatefulWidget {
   final bool isFavorite;
   final FocusNode? focusNode;
   final VoidCallback? onMoveLeft;
+  final VoidCallback? onMoveRight;
   final VoidCallback? onFocus;
   final VoidCallback? onToggleFavorite;
   final VoidCallback onTap;
@@ -2656,6 +2696,7 @@ class _LiveChannelCard extends StatefulWidget {
     this.isFavorite = false,
     this.focusNode,
     this.onMoveLeft,
+    this.onMoveRight,
     this.onFocus,
     this.onToggleFavorite,
     required this.onTap,
@@ -2700,6 +2741,13 @@ class _LiveChannelCardState extends State<_LiveChannelCard> {
         widget.onMoveLeft != null) {
       if (event is KeyDownEvent) {
         widget.onMoveLeft!();
+      }
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowRight &&
+        widget.onMoveRight != null) {
+      if (event is KeyDownEvent) {
+        widget.onMoveRight!();
       }
       return KeyEventResult.handled;
     }

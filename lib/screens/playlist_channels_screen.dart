@@ -6,6 +6,7 @@ import '../models/channel.dart';
 import '../models/favorite_item.dart';
 import '../models/live_mini_channel.dart';
 import '../models/playlist.dart';
+import '../services/app_toast_service.dart';
 import '../services/epg_service.dart';
 import '../services/favorites_service.dart';
 import '../services/hidden_categories_service.dart';
@@ -61,7 +62,11 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
   bool _isExitingFullscreen = false;
   Timer? _backDebounceTimer;
   final GlobalKey<LivePlayerViewState> _livePlayerKey = GlobalKey<LivePlayerViewState>();
+  final GlobalKey<_TvSafeM3uSearchBarState> _searchBarKey = GlobalKey<_TvSafeM3uSearchBarState>();
   final ScrollController _channelScrollController = ScrollController();
+  final FocusNode _miniPlayerFocusNode = FocusNode(debugLabel: 'M3uMiniPlayerFocus');
+  final FocusNode _firstChannelFocusNode = FocusNode(debugLabel: 'M3uFirstChannelFocus');
+  FocusNode? _lastFocusedChannelNode;
 
   @override
   void initState() {
@@ -156,6 +161,7 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
 
   @override
   void dispose() {
+    AppToastService.instance.dismiss();
     _connectionGeneration++;
     DeviceUtils.updateScreenKeepAlive(shouldKeepOn: false, immediate: true);
     DeviceUtils.setPipState(enabled: false);
@@ -167,6 +173,9 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
     HiddenCategoriesService.instance.removeListener(_onHiddenCategoriesChanged);
     _searchController.dispose();
     _channelScrollController.dispose();
+    _lastFocusedChannelNode = null;
+    _miniPlayerFocusNode.dispose();
+    _firstChannelFocusNode.dispose();
     _playerController?.removeListener(_onPlayerStateChanged);
     _playerController?.pause();
     _playerController?.dispose();
@@ -256,22 +265,22 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
           _allChannels = channels;
           _isRefreshing = false;
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Lista "${_currentPlaylist.name}" atualizada com sucesso!'),
-            backgroundColor: const Color(0xFF1E88E5),
-          ),
+        AppToastService.instance.show(
+          context,
+          message: 'Lista "${_currentPlaylist.name}" atualizada com sucesso!',
+          icon: Icons.check_circle_outline_rounded,
         );
       }
     } catch (e) {
       if (mounted) {
         setState(() => _isRefreshing = false);
         final safeMsg = UrlSanitizer.sanitizeErrorMessage(e.toString());
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Erro ao atualizar: $safeMsg'),
-            backgroundColor: const Color(0xFFC62828),
-          ),
+        AppToastService.instance.show(
+          context,
+          message: 'Erro ao atualizar: $safeMsg',
+          duration: const Duration(seconds: 4),
+          icon: Icons.error_outline_rounded,
+          accentColor: const Color(0xFFEF5350),
         );
       }
     }
@@ -338,28 +347,12 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
     );
     await FavoritesService.instance.toggleFavorite(item);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).clearSnackBars();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-        backgroundColor: const Color(0xFF14243B),
-        content: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              !wasFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-              color: !wasFav ? const Color(0xFFEF5350) : const Color(0xFF8A99AD),
-              size: 18,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              !wasFav ? 'Adicionado aos favoritos' : 'Removido dos favoritos',
-              style: const TextStyle(color: Colors.white, fontSize: 13),
-            ),
-          ],
-        ),
-      ),
+    AppToastService.instance.show(
+      context,
+      message: !wasFav ? 'Adicionado aos favoritos' : 'Removido dos favoritos',
+      duration: const Duration(seconds: 2),
+      icon: !wasFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+      accentColor: !wasFav ? const Color(0xFFEF5350) : AppColors.focusCyan,
     );
   }
 
@@ -422,16 +415,22 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
     }
 
     final generation = ++_connectionGeneration;
+    final enterFullscreen = keepFullscreen && !_isFullscreen;
 
     setState(() {
       _activeChannel = channel;
-      if (!keepFullscreen && !_isFullscreen) {
+      if (keepFullscreen) {
+        _isFullscreen = true;
+      } else if (!_isFullscreen) {
         _isFullscreen = false;
       }
       _isPlayerLoading = true;
       _isPlayerBuffering = false;
       _playerError = null;
     });
+    if (enterFullscreen) {
+      DeviceUtils.setVideoOrientation();
+    }
 
     final oldController = _playerController;
     _playerController = null;
@@ -596,27 +595,76 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
     _restoreActiveChannelVisibility();
   }
 
+  bool _isFocusableNodeActive(FocusNode node) {
+    final ctx = node.context;
+    if (ctx == null || !ctx.mounted || !node.canRequestFocus) {
+      return false;
+    }
+    final ro = ctx.findRenderObject();
+    return ro != null && ro.attached;
+  }
+
+  void _openMiniPlayerFullscreen() {
+    if (!mounted || _activeChannel == null) return;
+    if (!_isFullscreen) {
+      _toggleFullscreen();
+    }
+  }
+
+  void _focusMiniPlayer() {
+    if (!mounted || _activeChannel == null) return;
+    final current = FocusManager.instance.primaryFocus;
+    if (current != null &&
+        current != _miniPlayerFocusNode &&
+        !_miniPlayerFocusNode.descendants.contains(current)) {
+      _lastFocusedChannelNode = current;
+    }
+    if (_isFocusableNodeActive(_miniPlayerFocusNode)) {
+      _miniPlayerFocusNode.requestFocus();
+    }
+  }
+
+  void _returnFocusFromMiniPlayer() {
+    if (!mounted) return;
+    final saved = _lastFocusedChannelNode;
+    if (saved != null && _isFocusableNodeActive(saved)) {
+      saved.requestFocus();
+      return;
+    }
+    if (_isFocusableNodeActive(_firstChannelFocusNode)) {
+      _firstChannelFocusNode.requestFocus();
+    }
+  }
+
   void _restoreActiveChannelVisibility() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _activeChannel == null) return;
-      final items = _filteredChannels;
-      final idx = items.indexWhere((it) => it.streamUrl == _activeChannel!.streamUrl);
-      if (idx >= 0 && _channelScrollController.hasClients) {
-        final targetOffset = (idx * 84.0 - 80.0).clamp(
-          0.0,
-          _channelScrollController.position.maxScrollExtent,
-        );
-        _channelScrollController.animateTo(
-          targetOffset,
-          duration: const Duration(milliseconds: 300),
-          curve: Curves.easeOutCubic,
-        );
+      if (!mounted) return;
+      if (_activeChannel != null) {
+        final items = _filteredChannels;
+        final idx = items.indexWhere((it) => it.streamUrl == _activeChannel!.streamUrl);
+        if (idx >= 0 && _channelScrollController.hasClients) {
+          final targetOffset = (idx * 84.0 - 80.0).clamp(
+            0.0,
+            _channelScrollController.position.maxScrollExtent,
+          );
+          _channelScrollController.animateTo(
+            targetOffset,
+            duration: const Duration(milliseconds: 300),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      }
+      if (!_isFullscreen) {
+        _returnFocusFromMiniPlayer();
       }
     });
   }
 
   Future<void> _closeMiniPlayer() async {
+    final hadMiniFocus =
+        _miniPlayerFocusNode.hasFocus || _miniPlayerFocusNode.hasPrimaryFocus;
     _stabilityManager.setUserPaused(false);
+    _stabilityManager.pauseMonitoring();
     DeviceUtils.setPipState(enabled: false);
     DeviceUtils.updateScreenKeepAlive(shouldKeepOn: false, immediate: true);
     _stabilityManager.clearOpenWatchdog();
@@ -628,6 +676,8 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
     await oldController?.dispose();
 
     if (mounted) {
+      final savedFocus = _lastFocusedChannelNode;
+      _lastFocusedChannelNode = null;
       setState(() {
         _activeChannel = null;
         _isFullscreen = false;
@@ -636,6 +686,16 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
         _isPlayerBuffering = false;
       });
       DeviceUtils.restoreOrientation();
+      if (hadMiniFocus) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          if (savedFocus != null && _isFocusableNodeActive(savedFocus)) {
+            savedFocus.requestFocus();
+          } else if (_isFocusableNodeActive(_firstChannelFocusNode)) {
+            _firstChannelFocusNode.requestFocus();
+          }
+        });
+      }
     }
   }
 
@@ -671,7 +731,10 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
   }
 
   void _onChannelTap(M3uChannel channel) {
-    if (_activeChannel?.streamUrl == channel.streamUrl) {
+    if (_activeChannel?.streamUrl == channel.streamUrl &&
+        _playerController != null &&
+        _playerController!.value.isInitialized &&
+        _playerError == null) {
       _toggleFullscreen();
       return;
     }
@@ -696,6 +759,10 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
 
         // Se estiver em tela cheia de TV ao vivo:
         if (_isFullscreen && _activeChannel != null) {
+          if (_livePlayerKey.currentState?.isMiniGuideOpen ?? false) {
+            _livePlayerKey.currentState?.closeMiniGuide();
+            return;
+          }
           // Primeiro toque em Voltar com controles visíveis fecha apenas os controles
           if (_livePlayerKey.currentState?.isControlsVisible ?? false) {
             _livePlayerKey.currentState?.hideControls();
@@ -707,6 +774,7 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
         }
 
         if (_searchQuery.isNotEmpty || _searchController.text.isNotEmpty) {
+          _searchBarKey.currentState?.exitEditing();
           setState(() {
             _searchQuery = '';
             _searchController.clear();
@@ -799,7 +867,7 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
                       final showMini = _activeChannel != null;
 
                       if (showMini && isLandscape) {
-                        final maxAllowedWidthByHeight = (constraints.maxHeight - 24) * (16 / 9);
+                        final maxAllowedWidthByHeight = (constraints.maxHeight - 60) * (16 / 9);
                         final desiredWidth = (constraints.maxWidth * 0.42).clamp(260.0, 480.0);
                         final miniWidth = desiredWidth.clamp(200.0, maxAllowedWidthByHeight.clamp(200.0, 520.0));
 
@@ -810,13 +878,7 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
                               width: miniWidth,
                               child: Padding(
                                 padding: const EdgeInsets.all(12),
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(10),
-                                  child: AspectRatio(
-                                    aspectRatio: 16 / 9,
-                                    child: _buildMiniPlayerWidget(),
-                                  ),
-                                ),
+                                child: _buildInteractiveMiniPlayer(),
                               ),
                             ),
                             Expanded(
@@ -839,14 +901,8 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
                         children: [
                           if (showMini)
                             Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: AspectRatio(
-                                  aspectRatio: 16 / 9,
-                                  child: _buildMiniPlayerWidget(),
-                                ),
-                              ),
+                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                              child: _buildInteractiveMiniPlayer(),
                             ),
                           _buildFilterBar(),
                           Expanded(
@@ -882,7 +938,8 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
       fitMode: _fitMode,
       onFitModeChanged: (mode) => setState(() => _fitMode = mode),
       onTogglePlayPause: _togglePlayPause,
-      onToggleFullscreen: _toggleFullscreen,
+      onToggleFullscreen: () =>
+          _isFullscreen ? _handleBackFromFullscreen() : _toggleFullscreen(),
       onClose: isFullscreen ? null : _closeMiniPlayer,
       onRetry: _retryPlayback,
       onPreviousChannel: _playPreviousChannel,
@@ -950,6 +1007,20 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
 
   Widget _buildMiniPlayerWidget() => _buildLivePlayerWidget(isFullscreen: false);
 
+  Widget _buildInteractiveMiniPlayer() {
+    final active = _activeChannel;
+    if (active == null) return const SizedBox.shrink();
+    return LiveMiniPlayerFrame(
+      focusNode: _miniPlayerFocusNode,
+      channelName: active.name,
+      hasError: _playerError != null && !_isPlayerLoading,
+      onOpenFullscreen: _openMiniPlayerFullscreen,
+      onMoveRight: _returnFocusFromMiniPlayer,
+      onTogglePlayPause: _togglePlayPause,
+      child: _buildMiniPlayerWidget(),
+    );
+  }
+
   Widget _buildFilterBar() {
     return Container(
       color: const Color(0xFF0F1523),
@@ -958,6 +1029,7 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
         children: [
           // Campo de busca com suporte TV-safe (navegação D-pad não abre teclado automaticamente)
           _TvSafeM3uSearchBar(
+            key: _searchBarKey,
             controller: _searchController,
             query: _searchQuery,
             onChanged: (val) => setState(() => _searchQuery = val),
@@ -1002,14 +1074,14 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
               'Nenhum canal encontrado nesta categoria.',
               style: TextStyle(color: Color(0xFF8A99AD), fontSize: 16),
             ),
-            if (_searchQuery.isNotEmpty || _selectedCategory != 'Todos') ...[
+            if (_searchQuery.isNotEmpty || _selectedCategory != 'TODOS') ...[
               const SizedBox(height: 12),
               TextButton(
                 onPressed: () {
                   _searchController.clear();
                   setState(() {
                     _searchQuery = '';
-                    _selectedCategory = 'Todos';
+                    _selectedCategory = 'TODOS';
                   });
                 },
                 child: const Text('Limpar filtros', style: TextStyle(color: Color(0xFF00E5FF))),
@@ -1025,14 +1097,17 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
     return LayoutBuilder(
       builder: (context, constraints) {
         final isLandscape = constraints.maxWidth > constraints.maxHeight;
+        final canMoveToMini = _activeChannel != null && isLandscape;
 
         if (isLandscape) {
           // Layout em grade para TVs e telas largas em paisagem
+          final crossAxisCount =
+              (constraints.maxWidth / 320.0).ceil().clamp(1, 8);
           return GridView.builder(
             controller: _channelScrollController,
             padding: const EdgeInsets.all(16),
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 320,
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: crossAxisCount,
               mainAxisExtent: 80,
               crossAxisSpacing: 12,
               mainAxisSpacing: 12,
@@ -1054,7 +1129,11 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
               return _ChannelTile(
                 channel: channel,
                 isPlaying: isCurrent,
-                autofocus: isCurrent,
+                autofocus: false,
+                focusNode: index == 0 ? _firstChannelFocusNode : null,
+                onMoveLeft: (canMoveToMini && index % crossAxisCount == 0)
+                    ? _focusMiniPlayer
+                    : null,
                 isFavorite: isFav,
                 onToggleFavorite: () => _toggleChannelFavorite(channel),
                 onTap: () => _onChannelTap(channel),
@@ -1086,7 +1165,8 @@ class _PlaylistChannelsScreenState extends State<PlaylistChannelsScreen>
               child: _ChannelTile(
                 channel: channel,
                 isPlaying: isCurrent,
-                autofocus: isCurrent,
+                autofocus: false,
+                focusNode: index == 0 ? _firstChannelFocusNode : null,
                 isFavorite: isFav,
                 onToggleFavorite: () => _toggleChannelFavorite(channel),
                 onTap: () => _onChannelTap(channel),
@@ -1120,8 +1200,11 @@ class _CategoryFilterChipState extends State<_CategoryFilterChip> {
   @override
   Widget build(BuildContext context) {
     return FocusableActionDetector(
+      actions: DeviceUtils.activateAction(widget.onTap),
+      shortcuts: DeviceUtils.dpadSelectShortcuts,
       onShowFocusHighlight: (v) => setState(() => _isFocused = v),
       child: InkWell(
+        canRequestFocus: false,
         onTap: widget.onTap,
         borderRadius: BorderRadius.circular(20),
         child: AnimatedContainer(
@@ -1161,6 +1244,8 @@ class _ChannelTile extends StatefulWidget {
   final M3uChannel channel;
   final bool isPlaying;
   final bool isFavorite;
+  final FocusNode? focusNode;
+  final VoidCallback? onMoveLeft;
   final VoidCallback? onToggleFavorite;
   final VoidCallback onTap;
   final bool autofocus;
@@ -1169,6 +1254,8 @@ class _ChannelTile extends StatefulWidget {
     required this.channel,
     this.isPlaying = false,
     this.isFavorite = false,
+    this.focusNode,
+    this.onMoveLeft,
     this.onToggleFavorite,
     required this.onTap,
     this.autofocus = false,
@@ -1207,6 +1294,13 @@ class _ChannelTileState extends State<_ChannelTile> {
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event.logicalKey == LogicalKeyboardKey.arrowLeft &&
+        widget.onMoveLeft != null) {
+      if (event is KeyDownEvent) {
+        widget.onMoveLeft!();
+      }
+      return KeyEventResult.handled;
+    }
     if (_isSelectKey(event.logicalKey)) {
       if (event is KeyDownEvent) {
         if (!_isKeyDown) {
@@ -1226,17 +1320,17 @@ class _ChannelTileState extends State<_ChannelTile> {
         return KeyEventResult.handled;
       } else if (event is KeyUpEvent) {
         _longPressTimer?.cancel();
+        final shouldTap = _isKeyDown && !_longPressTriggered;
         _isKeyDown = false;
-        if (!_longPressTriggered) {
+        _longPressTriggered = false;
+        if (shouldTap) {
           widget.onTap();
         }
-        _longPressTriggered = false;
         return KeyEventResult.handled;
       }
     } else if (_isMenuKey(event.logicalKey)) {
-      if (event is KeyUpEvent) {
+      if (event is KeyDownEvent) {
         widget.onToggleFavorite?.call();
-        return KeyEventResult.handled;
       }
       return KeyEventResult.handled;
     }
@@ -1249,6 +1343,7 @@ class _ChannelTileState extends State<_ChannelTile> {
     final isHighlighted = isFocusHighlight || widget.isPlaying;
 
     return Focus(
+      focusNode: widget.focusNode,
       autofocus: widget.autofocus,
       onFocusChange: (focused) {
         if (!focused) {
@@ -1465,6 +1560,7 @@ class _TvSafeM3uSearchBar extends StatefulWidget {
   final ValueChanged<String> onChanged;
 
   const _TvSafeM3uSearchBar({
+    super.key,
     required this.controller,
     required this.query,
     required this.onChanged,
@@ -1476,18 +1572,48 @@ class _TvSafeM3uSearchBar extends StatefulWidget {
 
 class _TvSafeM3uSearchBarState extends State<_TvSafeM3uSearchBar> {
   final FocusNode _containerFocusNode = FocusNode();
-  final FocusNode _textFocusNode = FocusNode();
+  late final FocusNode _textFocusNode;
   bool _isFocused = false;
   bool _isEditing = false;
 
   @override
   void initState() {
     super.initState();
+    _textFocusNode = FocusNode(
+      onKeyEvent: (node, event) {
+        if (_isEditing &&
+            (event.logicalKey == LogicalKeyboardKey.escape ||
+                event.logicalKey == LogicalKeyboardKey.goBack)) {
+          if (event is KeyDownEvent) {
+            _stopEditing();
+          }
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+    );
     _textFocusNode.skipTraversal = true;
+    _textFocusNode.addListener(_onTextFocusChanged);
+  }
+
+  void _onTextFocusChanged() {
+    if (!mounted) return;
+    if (!_textFocusNode.hasFocus && _isEditing) {
+      _textFocusNode.skipTraversal = true;
+      setState(() => _isEditing = false);
+    }
+  }
+
+  void exitEditing() {
+    if (!mounted) return;
+    if (_isEditing) {
+      _stopEditing();
+    }
   }
 
   @override
   void dispose() {
+    _textFocusNode.removeListener(_onTextFocusChanged);
     _containerFocusNode.dispose();
     _textFocusNode.dispose();
     super.dispose();

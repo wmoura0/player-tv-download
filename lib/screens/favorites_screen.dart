@@ -1,17 +1,21 @@
 ﻿import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../models/channel.dart';
 import '../models/favorite_item.dart';
+import '../models/playlist.dart';
 import '../models/xtream_account.dart';
 import '../services/account_manager_service.dart';
 import '../services/app_toast_service.dart';
 import '../services/favorites_service.dart';
 import '../services/playback_progress_service.dart';
+import '../services/playlist_storage.dart';
 import '../services/secure_storage_service.dart';
 import '../services/user_profile_service.dart';
 import '../services/xtream_catalog_service.dart';
 import '../theme/app_colors.dart';
 import '../utils/device_utils.dart';
+import 'playlist_channels_screen.dart';
 import 'series_detail_screen.dart';
 import 'vod_detail_screen.dart';
 import 'xtream_catalog_screen.dart';
@@ -78,6 +82,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
   FavoriteItem? _lastRemovedItem;
   Timer? _undoHideTimer;
+  int _loadGeneration = 0;
 
   @override
   void initState() {
@@ -111,6 +116,9 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     }
     _undoBannerFocusNode.dispose();
     _backButtonFocusNode.dispose();
+    if (widget.catalogService == null) {
+      _service?.dispose();
+    }
     super.dispose();
   }
 
@@ -250,12 +258,14 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   }
 
   Future<void> _loadFavorites() async {
+    final gen = ++_loadGeneration;
     if (_accountKey.isEmpty) {
       if (mounted) setState(() => _isLoading = false);
       return;
     }
 
     final all = await FavoritesService.instance.getFavorites(scopeKey: _accountKey);
+    if (!mounted || gen != _loadGeneration) return;
     final live = all
         .where((i) => i.type == FavoriteType.live || i.type == FavoriteType.m3uChannel)
         .toList();
@@ -263,7 +273,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     final series = all.where((i) => i.type == FavoriteType.series).toList();
     final progressMap = await _loadSeriesProgressSummaries(series);
 
-    if (mounted) {
+    if (mounted && gen == _loadGeneration) {
       setState(() {
         _liveFavorites = live;
         _movieFavorites = movies;
@@ -318,6 +328,15 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     }
   }
 
+  bool _isNodeMountedAndAttached(FocusNode node) {
+    final ctx = node.context;
+    if (ctx == null || !ctx.mounted || !node.canRequestFocus) {
+      return false;
+    }
+    final ro = ctx.findRenderObject();
+    return ro != null && ro.attached;
+  }
+
   void _focusGridFirstItem([FavoritesCategoryType? category]) {
     if (!mounted) return;
     final targetCategory = category ?? _selectedCategory;
@@ -327,16 +346,19 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
         _gridScrollController.jumpTo(0);
       }
       final first = nodes.first;
-      if (first.context != null && first.canRequestFocus) {
+      if (_isNodeMountedAndAttached(first)) {
         first.requestFocus();
       } else {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
-          if (nodes.isNotEmpty && nodes.first.canRequestFocus) {
+          if (nodes.isNotEmpty && _isNodeMountedAndAttached(nodes.first)) {
             nodes.first.requestFocus();
           }
         });
       }
+    } else if (_lastRemovedItem != null &&
+        _isNodeMountedAndAttached(_undoBannerFocusNode)) {
+      _undoBannerFocusNode.requestFocus();
     }
   }
 
@@ -486,6 +508,50 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
   Future<void> _onLiveItemTap(FavoriteItem item) async {
     AppToastService.instance.dismiss();
+    if (item.type == FavoriteType.m3uChannel) {
+      final storage = PlaylistStorageService();
+      try {
+        final playlists = await storage.getPlaylists();
+        M3uPlaylist? targetPlaylist;
+        M3uChannel? targetChannel;
+        for (final p in playlists) {
+          if (p.id == item.scopeKey || targetPlaylist == null) {
+            final channels = await storage.loadChannels(p.id);
+            for (final ch in channels) {
+              if ((item.streamUrl != null && ch.streamUrl == item.streamUrl) ||
+                  ch.name == item.name) {
+                targetPlaylist = p;
+                targetChannel = ch;
+                break;
+              }
+            }
+            if (targetChannel != null) break;
+          }
+        }
+        if (!mounted) return;
+        if (targetPlaylist != null && targetChannel != null) {
+          await Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => PlaylistChannelsScreen(
+                playlist: targetPlaylist!,
+                storageService: storage,
+                initialChannel: targetChannel,
+              ),
+            ),
+          );
+          if (mounted) _loadFavorites();
+          return;
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      AppToastService.instance.show(
+        context,
+        message: 'Abra a lista M3U correspondente para assistir "${item.name}".',
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+
     final service = await _ensureCatalogService();
     if (!mounted) return;
     if (service == null) {
@@ -1435,6 +1501,99 @@ class _FavoritesSidebarItemState extends State<_FavoritesSidebarItem> {
   }
 }
 
+const Map<ShortcutActivator, Intent> _favoriteMenuOnlyShortcuts = {
+  SingleActivator(LogicalKeyboardKey.contextMenu, includeRepeats: false):
+      FavoriteToggleIntent(),
+  SingleActivator(LogicalKeyboardKey.info, includeRepeats: false):
+      FavoriteToggleIntent(),
+  SingleActivator(LogicalKeyboardKey.gameButtonX, includeRepeats: false):
+      FavoriteToggleIntent(),
+};
+
+class _FavoriteDpadKeyHelper {
+  Timer? _longPressTimer;
+  bool _isKeyDown = false;
+  bool _longPressTriggered = false;
+  int _repeatCount = 0;
+
+  void cancel() {
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
+    _isKeyDown = false;
+    _longPressTriggered = false;
+    _repeatCount = 0;
+  }
+
+  KeyEventResult handleKey(
+    KeyEvent event, {
+    required bool Function() isMounted,
+    VoidCallback? onMoveLeft,
+    required VoidCallback onTap,
+    required VoidCallback onRemoveDirect,
+    required VoidCallback onRequestConfirmRemove,
+  }) {
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowLeft && onMoveLeft != null) {
+      if (event is KeyDownEvent) {
+        cancel();
+        onMoveLeft();
+      }
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.delete ||
+        key == LogicalKeyboardKey.backspace ||
+        key == LogicalKeyboardKey.gameButtonY) {
+      if (event is KeyDownEvent) {
+        cancel();
+        onRemoveDirect();
+      }
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.space ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA) {
+      if (event is KeyDownEvent) {
+        cancel();
+        _isKeyDown = true;
+        _longPressTimer = Timer(const Duration(milliseconds: 600), () {
+          if (isMounted() && _isKeyDown && !_longPressTriggered) {
+            _longPressTriggered = true;
+            _isKeyDown = false;
+            HapticFeedback.mediumImpact();
+            onRequestConfirmRemove();
+          }
+        });
+        return KeyEventResult.handled;
+      } else if (event is KeyRepeatEvent) {
+        if (_isKeyDown && !_longPressTriggered) {
+          _repeatCount++;
+          if (_repeatCount >= 2) {
+            _longPressTriggered = true;
+            _isKeyDown = false;
+            _longPressTimer?.cancel();
+            HapticFeedback.mediumImpact();
+            onRequestConfirmRemove();
+          }
+        }
+        return KeyEventResult.handled;
+      } else if (event is KeyUpEvent) {
+        final shouldTap = _isKeyDown && !_longPressTriggered;
+        cancel();
+        if (shouldTap) {
+          onTap();
+        }
+        return KeyEventResult.handled;
+      }
+    }
+
+    return KeyEventResult.ignored;
+  }
+}
+
 class _FavoriteChannelTile extends StatefulWidget {
   final FavoriteItem item;
   final FocusNode? focusNode;
@@ -1459,43 +1618,23 @@ class _FavoriteChannelTile extends StatefulWidget {
 class _FavoriteChannelTileState extends State<_FavoriteChannelTile> {
   bool _isFocused = false;
   bool _isHovered = false;
-  bool _longPressTriggered = false;
+  final _FavoriteDpadKeyHelper _keyHelper = _FavoriteDpadKeyHelper();
+
+  @override
+  void dispose() {
+    _keyHelper.cancel();
+    super.dispose();
+  }
 
   KeyEventResult _handleExtraKeyEvent(FocusNode node, KeyEvent event) {
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.arrowLeft && widget.onMoveLeft != null) {
-      if (event is KeyDownEvent) {
-        widget.onMoveLeft!();
-      }
-      return KeyEventResult.handled;
-    }
-
-    if (key == LogicalKeyboardKey.delete ||
-        key == LogicalKeyboardKey.backspace ||
-        key == LogicalKeyboardKey.gameButtonY) {
-      if (event is KeyDownEvent) {
-        widget.onRemoveDirect();
-      }
-      return KeyEventResult.handled;
-    }
-
-    if (key == LogicalKeyboardKey.select ||
-        key == LogicalKeyboardKey.enter ||
-        key == LogicalKeyboardKey.numpadEnter ||
-        key == LogicalKeyboardKey.gameButtonA) {
-      if (event is KeyRepeatEvent) {
-        if (!_longPressTriggered) {
-          _longPressTriggered = true;
-          widget.onRequestConfirmRemove();
-        }
-        return KeyEventResult.handled;
-      }
-      if (event is KeyUpEvent) {
-        _longPressTriggered = false;
-      }
-    }
-
-    return KeyEventResult.ignored;
+    return _keyHelper.handleKey(
+      event,
+      isMounted: () => mounted,
+      onMoveLeft: widget.onMoveLeft,
+      onTap: widget.onTap,
+      onRemoveDirect: widget.onRemoveDirect,
+      onRequestConfirmRemove: widget.onRequestConfirmRemove,
+    );
   }
 
   @override
@@ -1512,8 +1651,9 @@ class _FavoriteChannelTileState extends State<_FavoriteChannelTile> {
           onTap: widget.onTap,
           onToggleFavorite: widget.onRemoveDirect,
         ),
-        shortcuts: DeviceUtils.dpadChannelShortcuts,
+        shortcuts: _favoriteMenuOnlyShortcuts,
         onShowFocusHighlight: (v) {
+          if (!v) _keyHelper.cancel();
           setState(() => _isFocused = v);
           if (v) {
             Scrollable.ensureVisible(
@@ -1694,43 +1834,23 @@ class _FavoritePosterCard extends StatefulWidget {
 class _FavoritePosterCardState extends State<_FavoritePosterCard> {
   bool _isFocused = false;
   bool _isHovered = false;
-  bool _longPressTriggered = false;
+  final _FavoriteDpadKeyHelper _keyHelper = _FavoriteDpadKeyHelper();
+
+  @override
+  void dispose() {
+    _keyHelper.cancel();
+    super.dispose();
+  }
 
   KeyEventResult _handleExtraKeyEvent(FocusNode node, KeyEvent event) {
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.arrowLeft && widget.onMoveLeft != null) {
-      if (event is KeyDownEvent) {
-        widget.onMoveLeft!();
-      }
-      return KeyEventResult.handled;
-    }
-
-    if (key == LogicalKeyboardKey.delete ||
-        key == LogicalKeyboardKey.backspace ||
-        key == LogicalKeyboardKey.gameButtonY) {
-      if (event is KeyDownEvent) {
-        widget.onRemoveDirect();
-      }
-      return KeyEventResult.handled;
-    }
-
-    if (key == LogicalKeyboardKey.select ||
-        key == LogicalKeyboardKey.enter ||
-        key == LogicalKeyboardKey.numpadEnter ||
-        key == LogicalKeyboardKey.gameButtonA) {
-      if (event is KeyRepeatEvent) {
-        if (!_longPressTriggered) {
-          _longPressTriggered = true;
-          widget.onRequestConfirmRemove();
-        }
-        return KeyEventResult.handled;
-      }
-      if (event is KeyUpEvent) {
-        _longPressTriggered = false;
-      }
-    }
-
-    return KeyEventResult.ignored;
+    return _keyHelper.handleKey(
+      event,
+      isMounted: () => mounted,
+      onMoveLeft: widget.onMoveLeft,
+      onTap: widget.onTap,
+      onRemoveDirect: widget.onRemoveDirect,
+      onRequestConfirmRemove: widget.onRequestConfirmRemove,
+    );
   }
 
   @override
@@ -1747,8 +1867,9 @@ class _FavoritePosterCardState extends State<_FavoritePosterCard> {
           onTap: widget.onTap,
           onToggleFavorite: widget.onRemoveDirect,
         ),
-        shortcuts: DeviceUtils.dpadChannelShortcuts,
+        shortcuts: _favoriteMenuOnlyShortcuts,
         onShowFocusHighlight: (v) {
+          if (!v) _keyHelper.cancel();
           setState(() => _isFocused = v);
           if (v) {
             Scrollable.ensureVisible(

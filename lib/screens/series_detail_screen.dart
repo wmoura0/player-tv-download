@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/favorite_item.dart';
 import '../models/xtream_catalog.dart';
 import '../models/xtream_series_info.dart';
+import '../services/app_toast_service.dart';
 import '../services/cloud_progress_sync_service.dart';
 import '../services/favorites_service.dart';
 import '../services/playback_progress_service.dart';
@@ -95,6 +96,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
   @override
   void dispose() {
     _loadGeneration++;
+    AppToastService.instance.dismiss();
     FavoritesService.instance.removeListener(_onFavoritesChanged);
     super.dispose();
   }
@@ -119,17 +121,12 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
     final isFav = await FavoritesService.instance.toggleFavorite(item);
     if (mounted) {
       setState(() => _isFavorite = isFav);
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            isFav ? 'Série adicionada aos favoritos' : 'Série removida dos favoritos',
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-          duration: const Duration(seconds: 2),
-          backgroundColor: isFav ? const Color(0xFF00E5FF) : const Color(0xFF37474F),
-          behavior: SnackBarBehavior.floating,
-        ),
+      AppToastService.instance.show(
+        context,
+        message: isFav ? 'Série adicionada aos favoritos' : 'Série removida dos favoritos',
+        duration: const Duration(seconds: 2),
+        icon: isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+        accentColor: isFav ? AppColors.focusCyan : AppColors.textSecondary,
       );
     }
   }
@@ -197,6 +194,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
 
   Future<SeriesInfoFetchResult?> _tryRecoverUnambiguousReindexedSeries({
     required XtreamSeriesItem target,
+    required int expectedGen,
   }) async {
     if (SeriesIdentityVerifier.parseTitleParts(target.name).canonicalBase.isEmpty) {
       return null;
@@ -298,6 +296,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
       }
     }
 
+    if (!mounted || expectedGen != _loadGeneration) return null;
     _currentSeries = matched;
     return candidateResult;
   }
@@ -337,6 +336,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
       }
 
       var syncCompletedInline = false;
+      var lateSyncPendingReload = false;
       final rawSyncFuture = widget.accountKey.trim().isNotEmpty
           ? CloudProgressSyncService.instance
               .syncAccount(
@@ -351,9 +351,12 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
           if (syncCompletedInline &&
               changed &&
               mounted &&
-              gen == _loadGeneration &&
-              _seriesInfo != null) {
-            unawaited(_reloadProgressFromLateSync(_seriesInfo!, gen));
+              gen == _loadGeneration) {
+            if (_seriesInfo != null) {
+              unawaited(_reloadProgressFromLateSync(_seriesInfo!, gen));
+            } else {
+              lateSyncPendingReload = true;
+            }
           }
         }),
       );
@@ -380,6 +383,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
       if (_shouldAttemptReindexRecovery(result)) {
         final recovered = await _tryRecoverUnambiguousReindexedSeries(
           target: _currentSeries,
+          expectedGen: gen,
         );
         if (!mounted || gen != _loadGeneration) return;
         if (recovered != null) {
@@ -424,6 +428,9 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
         _selectedSeasonNumber = initialSeason;
         _isLoading = false;
       });
+      if (lateSyncPendingReload) {
+        unawaited(_reloadProgressFromLateSync(info, gen));
+      }
     } catch (e) {
       if (!mounted || gen != _loadGeneration) return;
       final safeErr = UrlSanitizer.sanitizeErrorMessage(e.toString());

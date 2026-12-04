@@ -176,7 +176,11 @@ class _VodPlayerViewState extends State<VodPlayerView> {
     _startControlsTimer();
 
     if (_skipIntroFocusNode.hasFocus) {
-      _playPauseFocusNode.requestFocus();
+      if (_showControls && _playPauseFocusNode.canRequestFocus) {
+        _playPauseFocusNode.requestFocus();
+      } else if (_focusNode.canRequestFocus) {
+        _focusNode.requestFocus();
+      }
     }
   }
 
@@ -270,6 +274,25 @@ class _VodPlayerViewState extends State<VodPlayerView> {
         }
       });
     }
+
+    final errorCleared =
+        oldWidget.errorMessage != null && widget.errorMessage == null;
+    final wasCountdownActive = oldWidget.nextEpisodeCountdown != null &&
+        oldWidget.nextEpisodeCountdown! > 0;
+    final isCountdownActive = widget.nextEpisodeCountdown != null &&
+        widget.nextEpisodeCountdown! > 0;
+    final countdownCleared = wasCountdownActive && !isCountdownActive;
+
+    if ((errorCleared || countdownCleared) && widget.errorMessage == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_showControls && _playPauseFocusNode.canRequestFocus) {
+          _playPauseFocusNode.requestFocus();
+        } else if (_focusNode.canRequestFocus) {
+          _focusNode.requestFocus();
+        }
+      });
+    }
   }
 
   void _attachController(VideoPlayerController? c) {
@@ -317,7 +340,11 @@ class _VodPlayerViewState extends State<VodPlayerView> {
         setState(() {
           _lastShowSkipIntro = canSkip;
           if (!canSkip && _skipIntroFocusNode.hasFocus) {
-            _playPauseFocusNode.requestFocus();
+            if (_showControls && _playPauseFocusNode.canRequestFocus) {
+              _playPauseFocusNode.requestFocus();
+            } else if (_focusNode.canRequestFocus) {
+              _focusNode.requestFocus();
+            }
           }
         });
         if (canSkip && isNowPlaying) {
@@ -408,13 +435,18 @@ class _VodPlayerViewState extends State<VodPlayerView> {
     });
   }
 
-  void _handleBackPress() {
-    if (_isBackDebounced) return;
+  bool _tryConsumeBackDebounce() {
+    if (_isBackDebounced) return false;
     _isBackDebounced = true;
     _backDebounceTimer?.cancel();
     _backDebounceTimer = Timer(const Duration(milliseconds: 350), () {
       if (mounted) _isBackDebounced = false;
     });
+    return true;
+  }
+
+  void _handleBackPress() {
+    if (!_tryConsumeBackDebounce()) return;
 
     if (widget.errorMessage != null && !widget.isLoading) {
       widget.onBack?.call();
@@ -534,7 +566,9 @@ class _VodPlayerViewState extends State<VodPlayerView> {
       if (key == LogicalKeyboardKey.escape ||
           key == LogicalKeyboardKey.goBack ||
           key == LogicalKeyboardKey.backspace) {
-        widget.onBack?.call();
+        if (_tryConsumeBackDebounce()) {
+          widget.onBack?.call();
+        }
         return KeyEventResult.handled;
       }
 
@@ -546,6 +580,10 @@ class _VodPlayerViewState extends State<VodPlayerView> {
         widget.nextEpisodeCountdown! > 0 &&
         widget.errorMessage == null) {
       if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
+      if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown) {
+        return KeyEventResult.handled;
+      }
 
       if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
         if (_playNowCountdownFocusNode.hasFocus) {
@@ -570,7 +608,9 @@ class _VodPlayerViewState extends State<VodPlayerView> {
       if (key == LogicalKeyboardKey.escape ||
           key == LogicalKeyboardKey.goBack ||
           key == LogicalKeyboardKey.backspace) {
-        widget.onCancelNextEpisode?.call();
+        if (_tryConsumeBackDebounce()) {
+          widget.onCancelNextEpisode?.call();
+        }
         return KeyEventResult.handled;
       }
 
@@ -676,7 +716,8 @@ class _VodPlayerViewState extends State<VodPlayerView> {
       if (_playPauseFocusNode.hasFocus ||
           _seekBackFocusNode.hasFocus ||
           _seekForwardFocusNode.hasFocus ||
-          _nextEpFocusNode.hasFocus) {
+          _nextEpFocusNode.hasFocus ||
+          _skipIntroFocusNode.hasFocus) {
         if (widget.onBack != null) {
           _backFocusNode.requestFocus();
           return KeyEventResult.handled;
@@ -695,7 +736,8 @@ class _VodPlayerViewState extends State<VodPlayerView> {
       if (_playPauseFocusNode.hasFocus ||
           _seekBackFocusNode.hasFocus ||
           _seekForwardFocusNode.hasFocus ||
-          _nextEpFocusNode.hasFocus) {
+          _nextEpFocusNode.hasFocus ||
+          _skipIntroFocusNode.hasFocus) {
         if (widget.onFitModeChanged != null) {
           _fitFocusNode.requestFocus();
           return KeyEventResult.handled;
@@ -707,7 +749,9 @@ class _VodPlayerViewState extends State<VodPlayerView> {
     // 5c. Navegação D-Pad 2D e Seek: ArrowLeft
     if (key == LogicalKeyboardKey.arrowLeft) {
       if (_fitFocusNode.hasFocus) {
-        _backFocusNode.requestFocus();
+        if (widget.onBack != null) {
+          _backFocusNode.requestFocus();
+        }
         return KeyEventResult.handled;
       }
 
@@ -820,6 +864,7 @@ class _VodPlayerViewState extends State<VodPlayerView> {
     if (key == LogicalKeyboardKey.select ||
         key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.space) {
+      if (event is KeyRepeatEvent) return KeyEventResult.handled;
       if (_backFocusNode.hasFocus) {
         widget.onBack?.call();
       } else if (_seekBackFocusNode.hasFocus) {
@@ -1708,24 +1753,26 @@ class _VodPlayerViewState extends State<VodPlayerView> {
               overlayColor: const Color(0xFFE50914).withValues(alpha: 0.2),
               overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
             ),
-            child: Slider(
-              value: sliderValue,
-              onChanged: totalMs > 0
-                  ? (val) {
-                      setState(() {
-                        _isDraggingSlider = true;
-                        _dragSliderValue = val;
-                      });
-                      _startControlsTimer();
-                    }
-                  : null,
-              onChangeEnd: totalMs > 0
-                  ? (val) {
-                      setState(() => _isDraggingSlider = false);
-                      widget.onSeekFraction?.call(val);
-                      _startControlsTimer();
-                    }
-                  : null,
+            child: ExcludeFocus(
+              child: Slider(
+                value: sliderValue,
+                onChanged: totalMs > 0
+                    ? (val) {
+                        setState(() {
+                          _isDraggingSlider = true;
+                          _dragSliderValue = val;
+                        });
+                        _startControlsTimer();
+                      }
+                    : null,
+                onChangeEnd: totalMs > 0
+                    ? (val) {
+                        setState(() => _isDraggingSlider = false);
+                        widget.onSeekFraction?.call(val);
+                        _startControlsTimer();
+                      }
+                    : null,
+              ),
             ),
           ),
           Row(

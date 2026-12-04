@@ -466,6 +466,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       }
 
       // 3. Aciona play() após posicionar o cursor inicial
+      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
       await controller.play();
       if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
       PlayerDiagnostics.log('PLAY', 'controller.play() acionado (playWhenReady=true)');
@@ -795,6 +796,9 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
         return;
       }
 
+      _syncPipState(false);
+      DeviceUtils.setKeepScreenOn(false);
+      unawaited(_disposeCurrentController());
       setState(() {
         _errorMessage = details.shortUiMessage;
         _isLoading = false;

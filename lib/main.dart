@@ -222,6 +222,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     AccountManagerService.instance.removeListener(_onAccountOrProfileChanged);
     UserProfileService.instance.removeListener(_onAccountOrProfileChanged);
     _sharedCatalogService?.removeListener(_onCatalogServiceUpdated);
+    _sharedCatalogService?.dispose();
+    _sharedCatalogService = null;
     for (final n in _cwCardFocusNodes) {
       n.dispose();
     }
@@ -275,6 +277,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           : managed.id;
       _sharedCatalogService?.removeListener(_onCatalogServiceUpdated);
       _sharedCatalogService?.clearCache();
+      _sharedCatalogService?.dispose();
       _sharedCatalogService = null;
       SmartSourceResolver.instance.clearCache();
       FavoritesService.instance.clearMemoryCache();
@@ -468,6 +471,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
 
+    if (!mounted) return null;
     if (pass != null && pass.isNotEmpty) {
       _sharedCatalogService = XtreamCatalogService(
         serverUrl: account.serverUrl,
@@ -537,7 +541,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
       ).then((_) => _loadHomeData());
     } else {
-      _showNotice(categoryTitle);
+      _showNotice('$categoryTitle: funcionalidade em desenvolvimento.');
     }
   }
 
@@ -547,6 +551,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     try {
       final service = await _getOrInitCatalogService();
+      if (!mounted) return;
       if (service == null) {
         _showNotice('Para continuar, conecte-se com sua conta Xtream Codes.');
         return;
@@ -763,22 +768,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ).then((_) => _loadHomeData());
   }
 
-  void _showNotice(String itemTitle) {
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '$itemTitle: funcionalidade em desenvolvimento.',
-          style: const TextStyle(color: AppColors.textPrimary),
-        ),
-        backgroundColor: AppColors.surfaceSecondary,
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: const BorderSide(color: AppColors.focusCyan, width: 1),
-        ),
-      ),
+  void _showNotice(String message) {
+    if (!mounted) return;
+    AppToastService.instance.show(
+      context,
+      message: message,
+      duration: const Duration(seconds: 3),
+      icon: Icons.info_outline_rounded,
+      accentColor: AppColors.focusCyan,
     );
   }
 

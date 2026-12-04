@@ -97,7 +97,11 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
   int? _countdownSeconds;
   Timer? _countdownTimer;
   bool _hasTriggeredCompletion = false;
+  bool _hasPersistedCompletion = false;
   bool _hasTriggeredBingeCard = false;
+  bool _isInitialEpisode = true;
+  bool _isTransitioningEpisode = false;
+  bool _userCancelledCountdown = false;
 
   @override
   void initState() {
@@ -305,8 +309,8 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       // Se o episódio atingiu os créditos finais (<= 45s ou >= 96%) e o usuário saiu ou o timer disparou,
       // promove automaticamente o próximo episódio (se existir).
       if (isNearEnd) {
-        if (!_hasTriggeredCompletion) {
-          _hasTriggeredCompletion = true;
+        if (!_hasPersistedCompletion) {
+          _hasPersistedCompletion = true;
           await _handleEpisodeCompleted(sessionEpoch: sessionEpoch);
         }
         return;
@@ -489,7 +493,8 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       });
       if (hydratedEp != null &&
           (hydratedEp.id != prevId || hydratedEp.containerExtension != prevExt)) {
-        final posToKeep = _resumptionTarget ?? widget.initialPosition ?? Duration.zero;
+        final fallbackInitial = _isInitialEpisode ? widget.initialPosition : null;
+        final posToKeep = _resumptionTarget ?? fallbackInitial ?? Duration.zero;
         if (posToKeep.inSeconds >= 10) {
           unawaited(
             _progressService.saveContinueWatchingItem(
@@ -537,6 +542,12 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     _smartSourceConnectRetryAttempted = false;
     _smartSourceResolvedUrl = null;
     _isHandlingError = false;
+    _userCancelledCountdown = false;
+    _metrics = PlaybackMetrics(
+      mediaType: PlaybackMediaType.series,
+      title: '${widget.series.name} - T${_currentEpisode.seasonNumber}:E${_currentEpisode.episodeNum}',
+    );
+    _metrics.markRequestStart();
 
     // Hidratação instantânea do cache local com verificação estrita de identidade;
     // se vindo de SeriesDetailScreen já validado em rede nesta sessão, evita forceRefresh redundante na abertura.
@@ -593,6 +604,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     _recordStreamUrlsSource(_currentEpisode);
     _currentUrlIndex = 0;
     _hasTriggeredCompletion = false;
+    _hasPersistedCompletion = false;
     _hasTriggeredBingeCard = false;
     _cancelCountdown();
 
@@ -694,6 +706,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       }
 
       // 3. Aciona play() após posicionar o cursor inicial
+      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
       await controller.play();
       if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
       PlayerDiagnostics.log('PLAY', 'controller.play() acionado (playWhenReady=true)');
@@ -1182,6 +1195,9 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       if (c.value.isPlaying) {
         _syncPipState(true);
         DeviceUtils.setKeepScreenOn(true, force: true);
+      } else {
+        _syncPipState(false);
+        DeviceUtils.setKeepScreenOn(false);
       }
     }
 
@@ -1209,6 +1225,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
 
       // Binge-Watching antecipado nos créditos (quando faltarem 25s ou menos de vídeo):
       if (!_hasTriggeredBingeCard &&
+          !_userCancelledCountdown &&
           _nextEpisode != null &&
           SettingsService.instance.enableAutoPlayNextEpisode &&
           pos.inSeconds > 20 &&
@@ -1231,12 +1248,19 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
   }
 
   Future<void> _completeEpisodeAndMaybeAutoAdvance(int sessionEpoch) async {
-    await _handleEpisodeCompleted(sessionEpoch: sessionEpoch);
+    if (!_hasPersistedCompletion) {
+      _hasPersistedCompletion = true;
+      await _handleEpisodeCompleted(sessionEpoch: sessionEpoch);
+    }
     if (!mounted || sessionEpoch != _episodeSessionEpoch || _isExiting) return;
     if (_nextEpisode != null &&
         SettingsService.instance.enableAutoPlayNextEpisode &&
+        !_userCancelledCountdown &&
         _countdownSeconds == null) {
       _startNextEpisodeCountdown(initialSeconds: 5);
+    } else {
+      _syncPipState(false);
+      DeviceUtils.setKeepScreenOn(false);
     }
   }
 
@@ -1356,7 +1380,10 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     });
   }
 
-  void _cancelCountdown() {
+  void _cancelCountdown({bool byUser = false}) {
+    if (byUser) {
+      _userCancelledCountdown = true;
+    }
     _countdownTimer?.cancel();
     _countdownTimer = null;
     if (mounted && _countdownSeconds != null) {
@@ -1368,9 +1395,12 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
 
   void _playNextEpisode() {
     final next = _nextEpisode;
-    if (next == null) return;
+    if (next == null || _isTransitioningEpisode) return;
+    _isTransitioningEpisode = true;
+    _isInitialEpisode = false;
     final previousEp = _currentEpisode;
     final prevController = _controller;
+    prevController?.pause().catchError((_) {});
     _cancelCountdown();
     unawaited(_transitionToNextEpisode(previousEp, next, prevController));
   }
@@ -1380,67 +1410,71 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     XtreamSeriesEpisode next,
     VideoPlayerController? prevController,
   ) async {
-    final activeSeriesId = _activeSeriesId;
-    if (prevController != null && prevController.value.isInitialized) {
-      final pos = prevController.value.position;
-      final dur = prevController.value.duration;
-      final isNearEnd = dur.inSeconds > 0 &&
-          ((dur.inSeconds - pos.inSeconds) <= 45 ||
-              (pos.inSeconds / dur.inSeconds) >= 0.96);
-      if (isNearEnd) {
-        await _progressService.clearEpisodeProgress(
-          accountKey: widget.accountKey,
-          seriesId: activeSeriesId,
-          episodeId: previousEp.id,
-        );
-      } else if (pos.inSeconds >= 10 && dur > Duration.zero) {
-        await _progressService.saveEpisodeProgress(
-          accountKey: widget.accountKey,
-          seriesId: activeSeriesId,
-          episodeId: previousEp.id,
-          position: pos,
-          duration: dur,
-        );
+    try {
+      final activeSeriesId = _activeSeriesId;
+      if (prevController != null && prevController.value.isInitialized) {
+        final pos = prevController.value.position;
+        final dur = prevController.value.duration;
+        final isNearEnd = dur.inSeconds > 0 &&
+            ((dur.inSeconds - pos.inSeconds) <= 45 ||
+                (pos.inSeconds / dur.inSeconds) >= 0.96);
+        if (isNearEnd) {
+          await _progressService.clearEpisodeProgress(
+            accountKey: widget.accountKey,
+            seriesId: activeSeriesId,
+            episodeId: previousEp.id,
+          );
+        } else if (pos.inSeconds >= 10 && dur > Duration.zero) {
+          await _progressService.saveEpisodeProgress(
+            accountKey: widget.accountKey,
+            seriesId: activeSeriesId,
+            episodeId: previousEp.id,
+            position: pos,
+            duration: dur,
+          );
+        }
       }
-    }
 
-    await _progressService.saveLastWatchedEpisode(
-      accountKey: widget.accountKey,
-      seriesId: activeSeriesId,
-      episodeId: next.id,
-      seasonNumber: next.seasonNumber,
-      episodeNum: next.episodeNum,
-      isPromotedNext: true,
-    );
-
-    await _progressService.saveContinueWatchingItem(
-      accountKey: widget.accountKey,
-      item: ContinueWatchingItem(
-        streamId: next.id,
+      await _progressService.saveLastWatchedEpisode(
+        accountKey: widget.accountKey,
         seriesId: activeSeriesId,
-        type: ContinueWatchingType.series,
-        title: widget.series.name,
-        subtitle: 'T${next.seasonNumber}:E${next.episodeNum} • ${next.title}',
-        coverUrl: next.cover ?? widget.series.cover,
-        position: Duration.zero,
-        duration: next.durationSecs != null
-            ? Duration(seconds: next.durationSecs!)
-            : Duration.zero,
-        updatedAt: DateTime.now(),
-        containerExtension: next.containerExtension,
-        categoryId: widget.series.categoryId,
+        episodeId: next.id,
         seasonNumber: next.seasonNumber,
         episodeNum: next.episodeNum,
-      ),
-    );
+        isPromotedNext: true,
+      );
 
-    if (!mounted || _isExiting) return;
-    setState(() {
-      _currentEpisode = next;
-      _updateNextEpisode();
-    });
+      await _progressService.saveContinueWatchingItem(
+        accountKey: widget.accountKey,
+        item: ContinueWatchingItem(
+          streamId: next.id,
+          seriesId: activeSeriesId,
+          type: ContinueWatchingType.series,
+          title: widget.series.name,
+          subtitle: 'T${next.seasonNumber}:E${next.episodeNum} • ${next.title}',
+          coverUrl: next.cover ?? widget.series.cover,
+          position: Duration.zero,
+          duration: next.durationSecs != null
+              ? Duration(seconds: next.durationSecs!)
+              : Duration.zero,
+          updatedAt: DateTime.now(),
+          containerExtension: next.containerExtension,
+          categoryId: widget.series.categoryId,
+          seasonNumber: next.seasonNumber,
+          episodeNum: next.episodeNum,
+        ),
+      );
 
-    await _initCurrentEpisode();
+      if (!mounted || _isExiting) return;
+      setState(() {
+        _currentEpisode = next;
+        _updateNextEpisode();
+      });
+
+      await _initCurrentEpisode();
+    } finally {
+      _isTransitioningEpisode = false;
+    }
   }
 
   void _togglePlayPause() {
@@ -1450,6 +1484,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     if (c.value.isPlaying) {
       c.pause();
       _syncPipState(false);
+      DeviceUtils.setKeepScreenOn(false);
       _saveCurrentProgress();
     } else {
       // Se estava em contagem regressiva, cancela ao despausar
@@ -1531,13 +1566,14 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
           onNextEpisode: _nextEpisode != null ? _playNextEpisode : null,
           nextEpisodeTitle: _nextEpisodeDisplayTitle,
           nextEpisodeCountdown: _countdownSeconds,
-          onCancelNextEpisode: _cancelCountdown,
+          onCancelNextEpisode: () => _cancelCountdown(byUser: true),
           onPlayNextEpisodeNow: _playNextEpisode,
           isLoading: _isLoading || _smartSourceStatusMessage != null,
           isBuffering: _isBuffering,
           errorMessage: _errorMessage,
           onRetry: () => _initCurrentEpisode(
-            initialPosition: _resumptionTarget ?? widget.initialPosition,
+            initialPosition: _resumptionTarget ??
+                (_isInitialEpisode ? widget.initialPosition : null),
           ),
         ),
       ),

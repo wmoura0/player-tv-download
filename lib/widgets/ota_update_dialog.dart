@@ -116,8 +116,16 @@ class _OtaUpdateDialogState extends State<OtaUpdateDialog> {
         status == UpdateStatus.downloadInBackground ||
         status == UpdateStatus.resuming ||
         status == UpdateStatus.pausedBySystem;
+    final isVerifying = status == UpdateStatus.verifying;
+    final isUpToDate = status == UpdateStatus.upToDate;
 
-    return AlertDialog(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop && isDownloading) {
+          _service.moveToBackground();
+        }
+      },
+      child: AlertDialog(
       backgroundColor: AppColors.surfaceSecondary,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(20),
@@ -389,6 +397,7 @@ class _OtaUpdateDialogState extends State<OtaUpdateDialog> {
             child: const Text('Cancelar Download'),
           ),
           ElevatedButton.icon(
+            autofocus: true,
             onPressed: _continueInBackground,
             style: ElevatedButton.styleFrom(
               backgroundColor: AppColors.surfaceSecondary,
@@ -397,6 +406,24 @@ class _OtaUpdateDialogState extends State<OtaUpdateDialog> {
             ),
             icon: const Icon(Icons.visibility_off_rounded, size: 16),
             label: const Text('Segundo Plano'),
+          ),
+        ] else if (isVerifying) ...[
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(context).pop(),
+            style: TextButton.styleFrom(foregroundColor: AppColors.textSecondary),
+            child: const Text('Fechar'),
+          ),
+        ] else if (isUpToDate) ...[
+          ElevatedButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(context).pop(),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            child: const Text('Fechar', style: TextStyle(fontWeight: FontWeight.bold)),
           ),
         ] else if (status == UpdateStatus.readyToInstall || status == UpdateStatus.waitingConfirmation) ...[
           TextButton(
@@ -451,6 +478,7 @@ class _OtaUpdateDialogState extends State<OtaUpdateDialog> {
           ),
         ],
       ],
+    ),
     );
   }
 }

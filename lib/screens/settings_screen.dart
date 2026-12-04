@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/update_manifest.dart';
 import '../models/xtream_account.dart';
+import '../services/app_toast_service.dart';
 import '../services/ota_update_service.dart';
 import '../services/playback_progress_service.dart';
 import '../services/playlist_storage.dart';
@@ -65,6 +66,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    AppToastService.instance.dismiss();
     OtaUpdateService.instance.removeListener(_onOtaServiceChanged);
     _menuFocusNode.dispose();
     _contentFocusNode.dispose();
@@ -311,6 +313,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
 
     if (confirmed == true && mounted) {
+      SmartSourceResolver.instance.clearCache();
+      FavoritesService.instance.clearMemoryCache();
       widget.catalogService?.clearCache();
       Navigator.of(context).pushAndRemoveUntil(
         MaterialPageRoute(builder: (_) => const XtreamLoginScreen(autoLogin: false)),
@@ -320,22 +324,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _showSnackbar(String message) {
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message, style: const TextStyle(color: Color(0xFFF5F8FC))),
-        backgroundColor: const Color(0xFF0E1E2A),
-        duration: const Duration(seconds: 3),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: const BorderSide(color: Color(0xFF00E5FF), width: 1),
-        ),
-      ),
+    if (!mounted) return;
+    AppToastService.instance.show(
+      context,
+      message: message,
+      duration: const Duration(seconds: 3),
+      icon: Icons.info_outline_rounded,
+      accentColor: AppColors.focusCyan,
     );
   }
 
   Future<void> _openHiddenCategories() async {
+    final ownsService = widget.catalogService == null;
     XtreamCatalogService? service = widget.catalogService;
     if (service == null) {
       try {
@@ -356,25 +356,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (service != null) {
       try {
         final cats = await service.fetchLiveCategories();
-        if (mounted) {
-          final items = cats.map((c) => HiddenCategoryItem(id: c.id, name: c.name)).toList();
-          final scopeKey = PlaybackProgressService.buildAccountKey(
-            service.serverUrl,
-            service.username,
-          );
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => HiddenCategoriesScreen(
-                scopeKey: scopeKey,
-                sourceTitle: 'Conta Xtream (${widget.xtreamAccount?.username ?? service!.username})',
-                categories: items,
-              ),
+        if (!mounted) return;
+        final items = cats.map((c) => HiddenCategoryItem(id: c.id, name: c.name)).toList();
+        final scopeKey = PlaybackProgressService.buildAccountKey(
+          service.serverUrl,
+          service.username,
+        );
+        final sourceTitle = 'Conta Xtream (${widget.xtreamAccount?.username ?? service.username})';
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => HiddenCategoriesScreen(
+              scopeKey: scopeKey,
+              sourceTitle: sourceTitle,
+              categories: items,
             ),
-          );
-          return;
-        }
+          ),
+        );
+        return;
       } catch (e) {
+        if (!mounted) return;
         _showSnackbar('Erro ao carregar categorias Xtream: $e');
+      } finally {
+        if (ownsService) {
+          service.dispose();
+        }
       }
     }
 
@@ -392,23 +397,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
         }
         final items = uniqueGroups.map((g) => HiddenCategoryItem(id: g, name: g)).toList();
         items.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-        if (mounted) {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => HiddenCategoriesScreen(
-                scopeKey: p.id,
-                sourceTitle: 'Playlist M3U (${p.name})',
-                categories: items,
-              ),
+        if (!mounted) return;
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => HiddenCategoriesScreen(
+              scopeKey: p.id,
+              sourceTitle: 'Playlist M3U (${p.name})',
+              categories: items,
             ),
-          );
-          return;
-        }
+          ),
+        );
+        return;
       }
     } catch (e) {
+      if (!mounted) return;
       _showSnackbar('Erro ao carregar categorias M3U: $e');
     }
 
+    if (!mounted) return;
     _showSnackbar('Nenhuma fonte de canais de TV ao vivo encontrada.');
   }
 
@@ -562,15 +568,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                 // Coluna Direita: Painel de Conteúdo e Ações
                 Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 720),
-                        child: _buildSelectedContentPanel(accent),
-                      ),
-                    ),
-                  ),
+                  child: (_selectedSection == SettingsMenuSection.accountsAndProfiles ||
+                          _selectedSection == SettingsMenuSection.parentalControl ||
+                          _selectedSection == SettingsMenuSection.updates)
+                      ? Center(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.all(24),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 720),
+                              child: _buildSelectedContentPanel(accent),
+                            ),
+                          ),
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 720),
+                              child: _buildSelectedContentPanel(accent),
+                            ),
+                          ),
+                        ),
                 ),
               ],
             );
@@ -714,6 +732,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       if (!ok || !context.mounted) return;
                     }
                     await pinService.setHideAdultContent(val);
+                    if (!mounted) return;
                     _showSnackbar('Bloqueio adulto ${val ? "ativado" : "desativado"}.');
                   },
                 ),
@@ -737,6 +756,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             isCreatingNewPin: true,
                             onPinCreated: (newPin) async {
                               await pinService.setPin(newPin);
+                              if (!mounted) return;
                               _showSnackbar('PIN de 4 dígitos cadastrado com sucesso!');
                             },
                           );
@@ -763,6 +783,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             isCreatingNewPin: true,
                             onPinCreated: (newPin) async {
                               await pinService.setPin(newPin);
+                              if (!mounted) return;
                               _showSnackbar('Novo PIN atualizado com sucesso!');
                             },
                           );
@@ -828,8 +849,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
               ),
               padding: const EdgeInsets.all(24),
-              child: SingleChildScrollView(
-                child: Column(
+              child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -894,67 +914,119 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       runSpacing: 10,
                       children: profiles.map((p) {
                         final isSelected = p.id == currentProfile.id;
-                        return InkWell(
-                          onTap: () async {
-                            if (!isSelected) {
-                              await profileService.switchProfile(p.id);
-                              SmartSourceResolver.instance.clearCache();
-                              FavoritesService.instance.clearMemoryCache();
-                              widget.catalogService?.clearCache();
-                              if (!mounted) return;
-                              _showSnackbar('Perfil alterado para "${p.name}".');
+                        var chipFocused = false;
+                        return StatefulBuilder(
+                          builder: (chipContext, setChipState) {
+                            Future<void> selectProfile() async {
+                              if (!isSelected) {
+                                await profileService.switchProfile(p.id);
+                                SmartSourceResolver.instance.clearCache();
+                                FavoritesService.instance.clearMemoryCache();
+                                widget.catalogService?.clearCache();
+                                if (!mounted) return;
+                                _showSnackbar('Perfil alterado para "${p.name}".');
+                              }
                             }
-                          },
-                          borderRadius: BorderRadius.circular(12),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: isSelected ? accent.withValues(alpha: 0.2) : AppColors.background,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: isSelected ? accent : AppColors.borderSubtle,
-                                width: isSelected ? 2 : 1,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                CircleAvatar(
-                                  radius: 14,
-                                  backgroundColor: Color(p.avatarColor),
-                                  child: Icon(
-                                    p.isKids ? Icons.child_care_rounded : Icons.person_rounded,
-                                    size: 16,
-                                    color: Colors.black,
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  p.name,
-                                  style: TextStyle(
-                                    color: isSelected ? Colors.white : AppColors.textPrimary,
-                                    fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                                    fontSize: 14,
-                                  ),
-                                ),
-                                if (p.isKids) ...[
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: Colors.amber.shade800,
-                                      borderRadius: BorderRadius.circular(4),
+
+                            final highlighted = chipFocused;
+                            return FocusableActionDetector(
+                              actions: DeviceUtils.activateAction(selectProfile),
+                              shortcuts: DeviceUtils.dpadSelectShortcuts,
+                              onShowFocusHighlight: (v) =>
+                                  setChipState(() => chipFocused = v),
+                              child: Material(
+                                color: Colors.transparent,
+                                child: InkWell(
+                                  canRequestFocus: false,
+                                  onTap: selectProfile,
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 140),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 10,
                                     ),
-                                    child: const Text('KIDS', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.white)),
+                                    decoration: BoxDecoration(
+                                      color: highlighted
+                                          ? AppColors.focusCyan.withValues(alpha: 0.18)
+                                          : (isSelected
+                                              ? accent.withValues(alpha: 0.2)
+                                              : AppColors.background),
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: highlighted
+                                            ? AppColors.focusCyan
+                                            : (isSelected
+                                                ? accent
+                                                : AppColors.borderSubtle),
+                                        width: highlighted
+                                            ? AppColors.focusBorderWidth
+                                            : (isSelected ? 2 : 1),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        CircleAvatar(
+                                          radius: 14,
+                                          backgroundColor: Color(p.avatarColor),
+                                          child: Icon(
+                                            p.isKids
+                                                ? Icons.child_care_rounded
+                                                : Icons.person_rounded,
+                                            size: 16,
+                                            color: Colors.black,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Text(
+                                          p.name,
+                                          style: TextStyle(
+                                            color: (isSelected || highlighted)
+                                                ? Colors.white
+                                                : AppColors.textPrimary,
+                                            fontWeight: (isSelected || highlighted)
+                                                ? FontWeight.bold
+                                                : FontWeight.normal,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                        if (p.isKids) ...[
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.amber.shade800,
+                                              borderRadius: BorderRadius.circular(4),
+                                            ),
+                                            child: const Text(
+                                              'KIDS',
+                                              style: TextStyle(
+                                                fontSize: 10,
+                                                fontWeight: FontWeight.bold,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                        if (isSelected) ...[
+                                          const SizedBox(width: 8),
+                                          const Icon(
+                                            Icons.check_circle_rounded,
+                                            color: AppColors.focusCyan,
+                                            size: 16,
+                                          ),
+                                        ],
+                                      ],
+                                    ),
                                   ),
-                                ],
-                                if (isSelected) ...[
-                                  const SizedBox(width: 8),
-                                  const Icon(Icons.check_circle_rounded, color: AppColors.focusCyan, size: 16),
-                                ],
-                              ],
-                            ),
-                          ),
+                                ),
+                              ),
+                            );
+                          },
                         );
                       }).toList(),
                     ),
@@ -1041,7 +1113,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         }).toList(),
                       ),
                   ],
-                ),
               ),
             );
           },
@@ -1669,12 +1740,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     children: [
                       const Icon(Icons.new_releases_rounded, color: AppColors.primary, size: 22),
                       const SizedBox(width: 10),
-                      Text(
-                        'Nova Versão Disponível: ${manifest.version} (Build ${manifest.versionCode})',
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.textPrimary,
+                      Expanded(
+                        child: Text(
+                          'Nova Versão Disponível: ${manifest.version} (Build ${manifest.versionCode})',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.textPrimary,
+                          ),
                         ),
                       ),
                     ],
@@ -1731,20 +1806,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        ota.status == UpdateStatus.resuming
-                            ? 'Retomando download...'
-                            : ota.status == UpdateStatus.pausedBySystem
-                                ? 'Pausado pelo sistema (aguardando conexão)...'
-                                : ota.status == UpdateStatus.downloadInBackground
-                                    ? 'Download em segundo plano ativo'
-                                    : 'Baixando atualização...',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                          color: ota.status == UpdateStatus.pausedBySystem ? Colors.amberAccent : AppColors.textPrimary,
+                      Expanded(
+                        child: Text(
+                          ota.status == UpdateStatus.resuming
+                              ? 'Retomando download...'
+                              : ota.status == UpdateStatus.pausedBySystem
+                                  ? 'Pausado pelo sistema (aguardando conexão)...'
+                                  : ota.status == UpdateStatus.downloadInBackground
+                                      ? 'Download em segundo plano ativo'
+                                      : 'Baixando atualização...',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: ota.status == UpdateStatus.pausedBySystem ? Colors.amberAccent : AppColors.textPrimary,
+                          ),
                         ),
                       ),
+                      const SizedBox(width: 8),
                       Text(
                         '${(ota.downloadProgress * 100).toStringAsFixed(0)}%',
                         style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.primary),
@@ -1767,10 +1847,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        '${(ota.bytesDownloaded / (1024 * 1024)).toStringAsFixed(1)} MB de ${(ota.totalBytesToDownload / (1024 * 1024)).toStringAsFixed(1)} MB (WorkManager nativo)',
-                        style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                      Expanded(
+                        child: Text(
+                          '${(ota.bytesDownloaded / (1024 * 1024)).toStringAsFixed(1)} MB de ${(ota.totalBytesToDownload / (1024 * 1024)).toStringAsFixed(1)} MB (WorkManager nativo)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                        ),
                       ),
+                      const SizedBox(width: 8),
                       TextButton(
                         onPressed: () => ota.cancelDownload(),
                         child: const Text('Cancelar', style: TextStyle(color: AppColors.error, fontSize: 12)),
@@ -1944,6 +2029,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 16),
         _buildClearCachePanel(accent),
         const SizedBox(height: 16),
+        _buildParentalControlPanel(accent),
+        const SizedBox(height: 16),
+        _buildAccountsAndProfilesPanel(accent),
+        const SizedBox(height: 16),
         _buildLogoutPanel(accent),
       ],
     );
@@ -2112,6 +2201,7 @@ class _TvActionButtonState extends State<_TvActionButton> {
     const fg = Colors.white;
 
     return FocusableActionDetector(
+      enabled: widget.onTap != null,
       actions: widget.onTap == null ? {} : DeviceUtils.activateAction(widget.onTap!),
       shortcuts: DeviceUtils.dpadSelectShortcuts,
       onShowFocusHighlight: (v) => setState(() => _isFocused = v),
@@ -2133,28 +2223,30 @@ class _TvActionButtonState extends State<_TvActionButton> {
                 ]
               : null,
         ),
-        child: ElevatedButton.icon(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: bg,
-            foregroundColor: fg,
-            padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            elevation: isHighlighted ? 4 : 0,
-          ),
-          onPressed: widget.onTap,
-          icon: widget.isLoading
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: fg,
-                  ),
-                )
-              : Icon(widget.icon, size: 20),
-          label: Text(
-            widget.label,
-            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+        child: ExcludeFocus(
+          child: ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: bg,
+              foregroundColor: fg,
+              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              elevation: isHighlighted ? 4 : 0,
+            ),
+            onPressed: widget.onTap,
+            icon: widget.isLoading
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: fg,
+                    ),
+                  )
+                : Icon(widget.icon, size: 20),
+            label: Text(
+              widget.label,
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+            ),
           ),
         ),
       ),

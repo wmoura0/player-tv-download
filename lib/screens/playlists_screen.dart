@@ -1,8 +1,10 @@
 ﻿import 'package:flutter/material.dart';
 import '../models/playlist.dart';
+import '../services/app_toast_service.dart';
 import '../services/playlist_storage.dart';
 import '../services/url_sanitizer.dart';
 import '../theme/app_colors.dart';
+import '../utils/device_utils.dart';
 import 'add_playlist_dialog.dart';
 import 'playlist_channels_screen.dart';
 
@@ -29,7 +31,14 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
     _loadPlaylists();
   }
 
+  @override
+  void dispose() {
+    AppToastService.instance.dismiss();
+    super.dispose();
+  }
+
   Future<void> _loadPlaylists() async {
+    if (!mounted) return;
     setState(() => _isLoading = true);
     try {
       final playlists = await _storageService.getPlaylists();
@@ -55,13 +64,11 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
     if (result != null) {
       await _loadPlaylists();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
+      AppToastService.instance.show(
+        context,
+        message:
             'Lista "${result.name}" importada com sucesso (${result.channelCount} canais)!',
-          ),
-          backgroundColor: const Color(0xFF1E88E5),
-        ),
+        icon: Icons.check_circle_outline_rounded,
       );
     }
   }
@@ -73,22 +80,21 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
       final updated = await _storageService.refreshPlaylist(playlist);
       await _loadPlaylists();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
+      AppToastService.instance.show(
+        context,
+        message:
             'Lista "${updated.name}" atualizada! Total de ${updated.channelCount} canais.',
-          ),
-          backgroundColor: const Color(0xFF1E88E5),
-        ),
+        icon: Icons.check_circle_outline_rounded,
       );
     } catch (e) {
       if (!mounted) return;
       final safeMsg = UrlSanitizer.sanitizeErrorMessage(e.toString());
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erro ao atualizar: $safeMsg'),
-          backgroundColor: const Color(0xFFC62828),
-        ),
+      AppToastService.instance.show(
+        context,
+        message: 'Erro ao atualizar: $safeMsg',
+        duration: const Duration(seconds: 4),
+        icon: Icons.error_outline_rounded,
+        accentColor: AppColors.error,
       );
     } finally {
       if (mounted) {
@@ -125,11 +131,10 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
       await _storageService.deletePlaylist(playlist.id);
       await _loadPlaylists();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Lista "${playlist.name}" removida.'),
-          backgroundColor: const Color(0xFF37474F),
-        ),
+      AppToastService.instance.show(
+        context,
+        message: 'Lista "${playlist.name}" removida.',
+        icon: Icons.delete_outline_rounded,
       );
     }
   }
@@ -305,8 +310,15 @@ class _PlaylistCard extends StatefulWidget {
 }
 
 class _PlaylistCardState extends State<_PlaylistCard> {
+  final FocusNode _cardFocusNode = FocusNode();
   bool _isFocused = false;
   bool _isHovered = false;
+
+  @override
+  void dispose() {
+    _cardFocusNode.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -314,8 +326,18 @@ class _PlaylistCardState extends State<_PlaylistCard> {
     final sanitizedUrl = UrlSanitizer.sanitize(widget.playlist.url);
 
     return FocusableActionDetector(
+      focusNode: _cardFocusNode,
       autofocus: widget.autofocus,
-      onShowFocusHighlight: (v) => setState(() => _isFocused = v),
+      actions: DeviceUtils.activateAction(
+        widget.isRefreshing ? () {} : widget.onTap,
+      ),
+      shortcuts: DeviceUtils.dpadSelectShortcuts,
+      onFocusChange: (_) {
+        final primary = _cardFocusNode.hasPrimaryFocus;
+        if (mounted && _isFocused != primary) {
+          setState(() => _isFocused = primary);
+        }
+      },
       onShowHoverHighlight: (v) => setState(() => _isHovered = v),
       child: AnimatedScale(
         scale: isHighlighted ? 1.015 : 1.0,
@@ -348,6 +370,7 @@ class _PlaylistCardState extends State<_PlaylistCard> {
           child: Material(
             color: Colors.transparent,
             child: InkWell(
+              canRequestFocus: false,
               onTap: widget.isRefreshing ? null : widget.onTap,
               borderRadius: BorderRadius.circular(14),
               splashColor: AppColors.primary.withValues(alpha: 0.1),
@@ -414,11 +437,15 @@ class _PlaylistCardState extends State<_PlaylistCard> {
                                 ),
                               ),
                               const SizedBox(width: 8),
-                              Text(
-                                'Atualizado em ${_formatDate(widget.playlist.lastUpdated)}',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: Color(0xFF6E8299),
+                              Flexible(
+                                child: Text(
+                                  'Atualizado em ${_formatDate(widget.playlist.lastUpdated)}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: Color(0xFF6E8299),
+                                  ),
                                 ),
                               ),
                             ],
