@@ -15,7 +15,7 @@ void main() {
   });
 
   tearDown(() {
-    DeviceUtils.setMockAppVersion(versionCode: 24, versionName: '1.2.21');
+    DeviceUtils.setMockAppVersion(versionCode: 25, versionName: '1.2.22');
   });
 
   group('JessFlix v1.2.10+13 — Verificações de Versão e Atualização OTA', () {

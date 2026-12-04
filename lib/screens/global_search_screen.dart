@@ -167,7 +167,7 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
     if (widget.catalogService != null) {
       final service = widget.catalogService!;
 
-      // 1. Hidratação imediata em memória antes da rede
+      // 1. Hidrata apenas listas em cache, mantendo restrições antes de exibir resultados
       if (service.cachedAllLiveStreams != null &&
           service.cachedAllLiveStreams!.isNotEmpty) {
         _allLiveStreams = service.cachedAllLiveStreams!;
@@ -181,24 +181,24 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
         _allSeries = service.cachedAllSeries!;
       }
 
-      if (mounted &&
-          gen == _loadGeneration &&
-          (_allLiveStreams.isNotEmpty ||
-              _allVodStreams.isNotEmpty ||
-              _allSeries.isNotEmpty)) {
-        setState(() {
-          _isLoadingAll = false;
-          if (_currentQuery.isNotEmpty) _applyFilter();
-        });
-      }
-
-      // 2. Categorias + catálogos isolados e concorrentes com tratamento de erro por tipo
+      // 2. Categorias + catálogos isolados e concorrentes (categorias definem bloqueios/ocultos)
       Future<void> loadLive() async {
+        bool catsLoaded = false;
         try {
           final liveCats = await service.fetchLiveCategories();
           if (!mounted || gen != _loadGeneration) return;
           _restrictedLiveCats = _computeRestrictedCategories(liveCats);
-        } catch (_) {}
+          catsLoaded = true;
+        } catch (e) {
+          if (!mounted || gen != _loadGeneration) return;
+          _partialErrors.add('Categorias TV: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}');
+        }
+
+        if (!catsLoaded) {
+          // Sem categorias carregadas com segurança, evita expor canais possivelmente ocultos/bloqueados
+          _allLiveStreams = [];
+          return;
+        }
 
         if (_allLiveStreams.isEmpty) {
           try {
@@ -206,17 +206,28 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
             if (!mounted || gen != _loadGeneration) return;
             _allLiveStreams = live;
           } catch (e) {
+            if (!mounted || gen != _loadGeneration) return;
             _partialErrors.add('TV ao vivo: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}');
           }
         }
       }
 
       Future<void> loadVod() async {
+        bool catsLoaded = false;
         try {
           final vodCats = await service.fetchVodCategories();
           if (!mounted || gen != _loadGeneration) return;
           _restrictedVodCats = _computeRestrictedCategories(vodCats);
-        } catch (_) {}
+          catsLoaded = true;
+        } catch (e) {
+          if (!mounted || gen != _loadGeneration) return;
+          _partialErrors.add('Categorias Filmes: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}');
+        }
+
+        if (!catsLoaded) {
+          _allVodStreams = [];
+          return;
+        }
 
         if (_allVodStreams.isEmpty) {
           try {
@@ -224,17 +235,28 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
             if (!mounted || gen != _loadGeneration) return;
             _allVodStreams = vod;
           } catch (e) {
+            if (!mounted || gen != _loadGeneration) return;
             _partialErrors.add('Filmes: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}');
           }
         }
       }
 
       Future<void> loadSeries() async {
+        bool catsLoaded = false;
         try {
           final seriesCats = await service.fetchSeriesCategories();
           if (!mounted || gen != _loadGeneration) return;
           _restrictedSeriesCats = _computeRestrictedCategories(seriesCats);
-        } catch (_) {}
+          catsLoaded = true;
+        } catch (e) {
+          if (!mounted || gen != _loadGeneration) return;
+          _partialErrors.add('Categorias Séries: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}');
+        }
+
+        if (!catsLoaded) {
+          _allSeries = [];
+          return;
+        }
 
         if (_allSeries.isEmpty) {
           try {
@@ -242,6 +264,7 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
             if (!mounted || gen != _loadGeneration) return;
             _allSeries = series;
           } catch (e) {
+            if (!mounted || gen != _loadGeneration) return;
             _partialErrors.add('Séries: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}');
           }
         }
@@ -508,28 +531,10 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
 
   Widget _buildTabChip(String label, SearchFilterTab tab, Color accent) {
     final isSelected = _selectedTab == tab;
-    return InkWell(
+    return _SearchTabChip(
+      label: label,
+      isSelected: isSelected,
       onTap: () => setState(() => _selectedTab = tab),
-      borderRadius: BorderRadius.circular(20),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        decoration: BoxDecoration(
-          color: isSelected ? AppColors.primary.withValues(alpha: 0.18) : AppColors.surfaceSecondary,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(
-            color: isSelected ? AppColors.primary : AppColors.borderSubtle,
-            width: isSelected ? 1.5 : 1,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-            color: isSelected ? AppColors.primary : AppColors.textSecondary,
-          ),
-        ),
-      ),
     );
   }
 
@@ -703,6 +708,36 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
 
     if (hasMore) {
       entries.add(const _SearchListEntry.loadMore());
+    }
+
+    if (entries.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.filter_list_off_rounded, color: Color(0xFF64748B), size: 48),
+              const SizedBox(height: 12),
+              Text(
+                'Nenhum resultado nesta aba para "$_currentQuery"',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFF5F8FC),
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Selecione "Todos" acima para ver os resultados encontrados em outras categorias.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+              ),
+            ],
+          ),
+        ),
+      );
     }
 
     return ListView.builder(
@@ -976,6 +1011,89 @@ class _SearchResultTileState extends State<_SearchResultTile> {
                   size: 22,
                 ),
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SearchTabChip extends StatefulWidget {
+  final String label;
+  final bool isSelected;
+  final VoidCallback onTap;
+
+  const _SearchTabChip({
+    required this.label,
+    required this.isSelected,
+    required this.onTap,
+  });
+
+  @override
+  State<_SearchTabChip> createState() => _SearchTabChipState();
+}
+
+class _SearchTabChipState extends State<_SearchTabChip> {
+  bool _isFocused = false;
+  bool _isHovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final highlighted = _isFocused || _isHovered;
+    return FocusableActionDetector(
+      actions: DeviceUtils.activateAction(widget.onTap),
+      shortcuts: DeviceUtils.dpadSelectShortcuts,
+      onShowFocusHighlight: (v) => setState(() => _isFocused = v),
+      onShowHoverHighlight: (v) => setState(() => _isHovered = v),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          canRequestFocus: false,
+          onTap: widget.onTap,
+          borderRadius: BorderRadius.circular(20),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            decoration: BoxDecoration(
+              color: highlighted
+                  ? AppColors.focusCyan.withValues(alpha: 0.16)
+                  : (widget.isSelected
+                      ? AppColors.primary.withValues(alpha: 0.18)
+                      : AppColors.surfaceSecondary),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: highlighted
+                    ? AppColors.focusCyan
+                    : (widget.isSelected
+                        ? AppColors.primary
+                        : AppColors.borderSubtle),
+                width: highlighted
+                    ? AppColors.focusBorderWidth
+                    : (widget.isSelected ? 1.5 : 1),
+              ),
+              boxShadow: highlighted
+                  ? [
+                      BoxShadow(
+                        color: AppColors.focusCyan.withValues(alpha: 0.3),
+                        blurRadius: 8,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: Text(
+              widget.label,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: (widget.isSelected || highlighted)
+                    ? FontWeight.bold
+                    : FontWeight.normal,
+                color: highlighted
+                    ? Colors.white
+                    : (widget.isSelected
+                        ? AppColors.primary
+                        : AppColors.textSecondary),
+              ),
             ),
           ),
         ),

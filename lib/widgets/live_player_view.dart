@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 import '../models/live_mini_channel.dart';
 import '../services/url_sanitizer.dart';
+import '../theme/app_colors.dart';
 import '../utils/device_utils.dart';
 
 /// Modos de enquadramento do vídeo na tela (Original, Preencher ou Esticar).
@@ -294,7 +295,10 @@ class LivePlayerViewState extends State<LivePlayerView> {
     setState(() => _showControls = true);
     _startControlsTimer();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _showControls) {
+      if (mounted &&
+          _showControls &&
+          widget.isFullscreen &&
+          _playPauseFocusNode.canRequestFocus) {
         _playPauseFocusNode.requestFocus();
       }
     });
@@ -445,6 +449,26 @@ class LivePlayerViewState extends State<LivePlayerView> {
         }
       }
 
+      // No modo mini player, não captura setas direcionais e OK abre direto em tela cheia
+      if (!widget.isFullscreen) {
+        if (event.logicalKey == LogicalKeyboardKey.arrowLeft ||
+            event.logicalKey == LogicalKeyboardKey.arrowRight ||
+            event.logicalKey == LogicalKeyboardKey.arrowUp ||
+            event.logicalKey == LogicalKeyboardKey.arrowDown) {
+          return KeyEventResult.ignored;
+        }
+        final isSelectKey = event.logicalKey == LogicalKeyboardKey.select ||
+            event.logicalKey == LogicalKeyboardKey.enter ||
+            event.logicalKey == LogicalKeyboardKey.space ||
+            event.logicalKey == LogicalKeyboardKey.gameButtonA ||
+            event.logicalKey == LogicalKeyboardKey.numpadEnter;
+        if (isSelectKey && widget.errorMessage == null) {
+          widget.onToggleFullscreen();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+
       // Qualquer outra tecla (Enter, Select, Espaço, Setas Left/Right): APENAS revela os controles e foca o botão central
       // Requisito estrito: OK com controles ocultos NÃO pausa nem executa ações inesperadas!
       _revealControls();
@@ -571,9 +595,15 @@ class LivePlayerViewState extends State<LivePlayerView> {
 
     if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
       _startControlsTimer();
-      // Da Linha Inferior -> sobe para o Play/Pause Central
+      // Da Linha Inferior -> sobe para o Play/Pause Central (apenas em tela cheia)
       if (_fitFocusNode.hasFocus || _fsFocusNode.hasFocus) {
-        _playPauseFocusNode.requestFocus();
+        if (widget.isFullscreen && _playPauseFocusNode.canRequestFocus) {
+          _playPauseFocusNode.requestFocus();
+        } else if (widget.onOpenGuide != null && _guideFocusNode.canRequestFocus) {
+          _guideFocusNode.requestFocus();
+        } else if (widget.onToggleFavorite != null && _favFocusNode.canRequestFocus) {
+          _favFocusNode.requestFocus();
+        }
         return KeyEventResult.handled;
       }
       // Da Linha Central -> sobe para a Barra Superior
@@ -601,8 +631,10 @@ class LivePlayerViewState extends State<LivePlayerView> {
           _prevChannelFocusNode.requestFocus();
         } else if (_favFocusNode.hasFocus && widget.isFullscreen && widget.onNextChannel != null && _nextChannelFocusNode.canRequestFocus) {
           _nextChannelFocusNode.requestFocus();
-        } else {
+        } else if (widget.isFullscreen && _playPauseFocusNode.canRequestFocus) {
           _playPauseFocusNode.requestFocus();
+        } else if (_fsFocusNode.canRequestFocus) {
+          _fsFocusNode.requestFocus();
         }
         return KeyEventResult.handled;
       }
@@ -700,7 +732,7 @@ class LivePlayerViewState extends State<LivePlayerView> {
 
         return Focus(
           focusNode: _focusNode,
-          autofocus: true,
+          autofocus: widget.isFullscreen,
           onKeyEvent: _handleKeyEvent,
           child: GestureDetector(
             onTap: _toggleControls,
@@ -1774,6 +1806,234 @@ class _MiniGuideChannelTileState extends State<_MiniGuideChannelTile> {
                     ),
                   ),
                 ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Moldura focável para o mini player de TV ao vivo que permite abrir
+/// diretamente o canal ativo em tela cheia (via D-pad Direita -> OK ou toque),
+/// mesmo enquanto o usuário navega pelo EPG de outros canais.
+class LiveMiniPlayerFrame extends StatefulWidget {
+  final FocusNode focusNode;
+  final String channelName;
+  final bool hasError;
+  final VoidCallback onOpenFullscreen;
+  final VoidCallback? onMoveLeft;
+  final VoidCallback? onMoveRight;
+  final VoidCallback? onTogglePlayPause;
+  final Widget child;
+
+  const LiveMiniPlayerFrame({
+    super.key,
+    required this.focusNode,
+    required this.channelName,
+    this.hasError = false,
+    required this.onOpenFullscreen,
+    this.onMoveLeft,
+    this.onMoveRight,
+    this.onTogglePlayPause,
+    required this.child,
+  });
+
+  @override
+  State<LiveMiniPlayerFrame> createState() => _LiveMiniPlayerFrameState();
+}
+
+class _LiveMiniPlayerFrameState extends State<LiveMiniPlayerFrame> {
+  bool _isFocused = false;
+  bool _selectKeyDown = false;
+
+  bool _isSelectKey(LogicalKeyboardKey key) {
+    return key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.space ||
+        key == LogicalKeyboardKey.gameButtonA ||
+        key == LogicalKeyboardKey.numpadEnter;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      focusNode: widget.focusNode,
+      onFocusChange: (focused) {
+        if (!focused) {
+          _selectKeyDown = false;
+        }
+        if (mounted) {
+          setState(() => _isFocused = focused);
+        }
+      },
+      onKeyEvent: (node, event) {
+        final key = event.logicalKey;
+        if (key == LogicalKeyboardKey.arrowLeft && widget.onMoveLeft != null) {
+          if (event is KeyDownEvent) {
+            _selectKeyDown = false;
+            widget.onMoveLeft!();
+          }
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.arrowRight && widget.onMoveRight != null) {
+          if (event is KeyDownEvent) {
+            _selectKeyDown = false;
+            widget.onMoveRight!();
+          }
+          return KeyEventResult.handled;
+        }
+        if ((widget.focusNode.hasPrimaryFocus || !widget.hasError) &&
+            _isSelectKey(key)) {
+          if (event is KeyDownEvent) {
+            _selectKeyDown = true;
+            return KeyEventResult.handled;
+          } else if (event is KeyRepeatEvent) {
+            return KeyEventResult.handled;
+          } else if (event is KeyUpEvent) {
+            final shouldOpen = _selectKeyDown;
+            _selectKeyDown = false;
+            if (shouldOpen) {
+              widget.onOpenFullscreen();
+            }
+            return KeyEventResult.handled;
+          }
+        }
+        if (key == LogicalKeyboardKey.mediaPlayPause ||
+            key == LogicalKeyboardKey.mediaPlay ||
+            key == LogicalKeyboardKey.mediaPause) {
+          if (event is KeyDownEvent) {
+            widget.onTogglePlayPause?.call();
+          }
+          return KeyEventResult.handled;
+        }
+        if (!widget.hasError &&
+            (key == LogicalKeyboardKey.arrowUp ||
+                key == LogicalKeyboardKey.arrowDown ||
+                key == LogicalKeyboardKey.arrowRight)) {
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0A141E),
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(
+            color: _isFocused
+                ? AppColors.focusCyan
+                : AppColors.primary.withValues(alpha: 0.45),
+            width: _isFocused ? AppColors.focusBorderWidth : 1.2,
+          ),
+          boxShadow: _isFocused
+              ? [
+                  BoxShadow(
+                    color: AppColors.focusCyan.withValues(alpha: 0.35),
+                    blurRadius: 12,
+                    spreadRadius: 1,
+                  ),
+                ]
+              : null,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ExcludeFocus(
+                excluding: !widget.hasError,
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: widget.child,
+                ),
+              ),
+              Material(
+                color: _isFocused
+                    ? AppColors.primary.withValues(alpha: 0.24)
+                    : const Color(0xFF0E1B2B),
+                child: InkWell(
+                  key: const Key('btn_mini_player_open_fullscreen'),
+                  canRequestFocus: false,
+                  onTap: widget.onOpenFullscreen,
+                  child: Container(
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: const BoxDecoration(
+                      border: Border(
+                        top: BorderSide(color: Color(0xFF1A2D42), width: 1),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: const BoxDecoration(
+                            color: Color(0xFFEF5350),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            widget.channelName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFFF0F4F8),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _isFocused
+                                ? AppColors.focusCyan
+                                : AppColors.primary.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: _isFocused
+                                  ? AppColors.focusCyan
+                                  : AppColors.primary.withValues(alpha: 0.65),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.open_in_full_rounded,
+                                size: 13,
+                                color: _isFocused
+                                    ? const Color(0xFF07111A)
+                                    : AppColors.focusCyan,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                _isFocused ? 'OK • Tela cheia' : 'Tela cheia',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  color: _isFocused
+                                      ? const Color(0xFF07111A)
+                                      : AppColors.focusCyan,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ],
           ),
         ),

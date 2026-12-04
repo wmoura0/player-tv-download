@@ -367,7 +367,7 @@ class _XtreamLoginScreenState extends State<XtreamLoginScreen> {
       padding: const EdgeInsets.all(24),
       decoration: BoxDecoration(
         color: AppColors.surfaceSecondary,
-        shape: BoxShape.circle,
+        borderRadius: BorderRadius.circular(16),
         border: Border.all(color: AppColors.borderSubtle),
         boxShadow: const [
           BoxShadow(
@@ -467,6 +467,8 @@ class _XtreamLoginScreenState extends State<XtreamLoginScreen> {
               suffixIcon: Focus(
                 canRequestFocus: false,
                 skipTraversal: true,
+                descendantsAreFocusable: false,
+                descendantsAreTraversable: false,
                 child: IconButton(
                   icon: Icon(
                     _obscurePassword ? Icons.visibility_outlined : Icons.visibility_off_outlined,
@@ -528,13 +530,15 @@ class _XtreamLoginScreenState extends State<XtreamLoginScreen> {
                     ),
                     child: Row(
                       children: [
-                        Checkbox(
-                          value: _rememberCredentials,
-                          activeColor: AppColors.primary,
-                          checkColor: Colors.white,
-                          onChanged: _isLoading
-                              ? null
-                              : (val) => setState(() => _rememberCredentials = val ?? false),
+                        ExcludeFocus(
+                          child: Checkbox(
+                            value: _rememberCredentials,
+                            activeColor: AppColors.primary,
+                            checkColor: Colors.white,
+                            onChanged: _isLoading
+                                ? null
+                                : (val) => setState(() => _rememberCredentials = val ?? false),
+                          ),
                         ),
                         const Expanded(
                           child: Text(
