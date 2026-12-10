@@ -1,11 +1,11 @@
 {
-  "version": "1.2.22",
-  "versionCode": 25,
+  "version": "1.2.23",
+  "versionCode": 26,
   "minSupportedVersion": "1.0.0",
-  "apkUrl": "https://github.com/wmoura0/player-tv-download/releases/download/v1.2.22/JessFlix-v1.2.22.apk",
-  "fileSize": 60184065,
-  "sha256": "7a9eb49ce061de66b88ca7f19f2540e63fb78112e4e40b70c5c635bed255322a",
-  "releaseNotes": "• Tela cheia direta pelo mini player da TV ao vivo: mesmo vendo o EPG de outro canal na lista, pressionar Direita move o foco para o mini player e OK abre imediatamente o canal em reprodução em tela cheia; Esquerda retorna ao canal focado na lista (Xtream e M3U).\n• Melhorias gerais de estabilidade e navegação D-pad: transição contínua entre episódios em Séries, foco automático no programa NO AR ao abrir o EPG, gerenciamento confiável de avisos na tela e ajustes de navegação em Favoritos, Busca Global, Configurações, Login e diálogo OTA.",
-  "publishedAt": "2026-12-04T23:53:15.000Z",
+  "apkUrl": "https://github.com/wmoura0/player-tv-download/releases/download/v1.2.23/JessFlix-v1.2.23.apk",
+  "fileSize": 60216833,
+  "sha256": "b206b586af92208be661ebef9dbb8046d64d0ccb0b13c1bcf5ce6ce694fcc4aa",
+  "releaseNotes": "• Abertura mais rápida e confiável de Filmes e Séries na 1ª tentativa: retry automático e silencioso em falhas transitórias/timeouts de cold start antes de exibir erro, carregamento imediato do progresso local nas telas de detalhes sem bloquear na nuvem e limpeza reforçada de conexões do player.\n• Busca global nas abas Filmes e Séries: pesquisar em Filmes busca em todos os filmes do servidor e pesquisar em Séries busca em todas as séries, independentemente da categoria selecionada, preservando a categoria, foco D-pad e bloqueios de controle parental/categorias ocultas.",
+  "publishedAt": "2026-12-10T14:02:50.000Z",
   "mandatory": false
 }
