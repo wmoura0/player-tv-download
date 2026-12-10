@@ -1185,6 +1185,7 @@ class _VodPlayerViewState extends State<VodPlayerView> {
           child: Image.network(
             widget.coverUrl!,
             fit: BoxFit.cover,
+            cacheWidth: 240,
             errorBuilder: (_, _, _) => _buildFallbackIcon(size),
           ),
         ),
@@ -1223,7 +1224,7 @@ class _VodPlayerViewState extends State<VodPlayerView> {
             const SizedBox(height: 14),
             Text(
               widget.isLoading
-                  ? (widget.loadingMessage ?? (widget.badgeText == 'SÉRIE' ? 'Carregando episódio...' : 'Carregando filme...'))
+                  ? (widget.loadingMessage ?? 'Conectando...')
                   : 'Ajustando buffer...',
               style: const TextStyle(
                 color: Color(0xFFF0F4F8),
@@ -1355,6 +1356,7 @@ class _VodPlayerViewState extends State<VodPlayerView> {
                                   : null,
                             ),
                             child: ElevatedButton.icon(
+                              autofocus: true,
                               focusNode: _retryFocusNode,
                               onPressed: widget.onRetry,
                               icon: const Icon(Icons.refresh_rounded, size: 16),

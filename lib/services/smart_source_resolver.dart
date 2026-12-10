@@ -139,6 +139,28 @@ class SmartSourceResolver {
     return null;
   }
 
+  /// Retorna URL VOD previamente validada em cache para o `streamId`, quando disponível.
+  String? getCachedVodSource(
+    int streamId, {
+    XtreamCatalogService? catalogService,
+  }) {
+    if (catalogService != null) {
+      return _validatedSourceCache[
+        _vodCacheKey(streamId, catalogService: catalogService)
+      ];
+    }
+    final legacyKey = 'vod-$streamId';
+    if (_validatedSourceCache.containsKey(legacyKey)) {
+      return _validatedSourceCache[legacyKey];
+    }
+    for (final entry in _validatedSourceCache.entries) {
+      if (entry.key.endsWith('#$legacyKey')) {
+        return entry.value;
+      }
+    }
+    return null;
+  }
+
   /// Normaliza títulos de séries para comparação resiliente, removendo anos duplicados,
   /// tags entre parênteses/colchetes e espaços supérfluos.
   static String normalizeTitle(String title) {
@@ -251,6 +273,47 @@ class SmartSourceResolver {
     return outcome.ok;
   }
 
+  Future<void> _drainAndCancelStream(http.StreamedResponse response) async {
+    try {
+      await response.stream
+          .listen((_) {})
+          .cancel()
+          .timeout(const Duration(milliseconds: 300), onTimeout: () {});
+    } catch (_) {}
+  }
+
+  bool _isInvalidMediaContentType(String? contentType, String url) {
+    if (contentType == null || contentType.trim().isEmpty) return false;
+    final lowerType = contentType.toLowerCase();
+    if (lowerType.startsWith('text/html')) return true;
+    final lowerPath = Uri.tryParse(url)?.path.toLowerCase() ?? url.toLowerCase();
+    if (lowerType.startsWith('text/plain') && !lowerPath.endsWith('.m3u8')) {
+      return true;
+    }
+    return false;
+  }
+
+  bool _shouldAttemptReindexAfterProbes(List<_ProbeAttemptOutcome> outcomes) {
+    if (outcomes.isEmpty) return true;
+    for (final o in outcomes) {
+      if (o.statusCode == 404 ||
+          o.errorKind == 'http_404' ||
+          o.errorKind == 'empty_body' ||
+          o.errorKind == 'invalid_content_type' ||
+          o.errorKind == 'head_failed') {
+        return true;
+      }
+      if (o.statusCode != null &&
+          o.statusCode! >= 400 &&
+          o.statusCode! < 500 &&
+          o.statusCode != 401 &&
+          o.statusCode != 403) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<_ProbeAttemptOutcome> _probeUrlDetailed(
     String url, {
     http.Client? client,
@@ -269,36 +332,44 @@ class SmartSourceResolver {
       final streamedResponse = await httpClient.send(req).timeout(timeout);
       final code = streamedResponse.statusCode;
       final len = streamedResponse.contentLength;
+      final contentType = streamedResponse.headers['content-type'];
 
       // Status 416 (Range Not Satisfiable) confirma que o arquivo existe no servidor mas não aceita Range de 1024
       if (code == 416) {
-        streamedResponse.stream.listen((_) {}).cancel().catchError((_) {});
+        await _drainAndCancelStream(streamedResponse);
         return _ProbeAttemptOutcome(ok: true, statusCode: code);
       }
 
       // Se o servidor retornou 404, o recurso NÃO existe. NUNCA fazer fallback para HEAD!
       if (code == 404) {
-        streamedResponse.stream.listen((_) {}).cancel().catchError((_) {});
+        await _drainAndCancelStream(streamedResponse);
         return _ProbeAttemptOutcome(ok: false, statusCode: code, errorKind: 'http_404');
       }
 
       if (code == 401 || code == 403) {
-        streamedResponse.stream.listen((_) {}).cancel().catchError((_) {});
+        await _drainAndCancelStream(streamedResponse);
         PlayerDiagnostics.log('SMART_SOURCE_PROBE', 'Acesso negado na sonda (HTTP $code).');
         return _ProbeAttemptOutcome(ok: false, statusCode: code, errorKind: 'http_auth');
       }
 
       // Respostas com Content-Length explicitamente 0 não são fluxos de mídia válidos
       if (len != null && len == 0) {
-        streamedResponse.stream.listen((_) {}).cancel().catchError((_) {});
+        await _drainAndCancelStream(streamedResponse);
         return _ProbeAttemptOutcome(ok: false, statusCode: code, errorKind: 'empty_body');
+      }
+
+      // Rejeita páginas HTML / texto de erro que respondem HTTP 200 (ex.: Cloudflare/proxy)
+      if (code >= 200 && code < 400 && _isInvalidMediaContentType(contentType, url)) {
+        await _drainAndCancelStream(streamedResponse);
+        PlayerDiagnostics.log('SMART_SOURCE_PROBE', 'Resposta HTTP $code rejeitada por Content-Type inválido ($contentType).');
+        return _ProbeAttemptOutcome(ok: false, statusCode: code, errorKind: 'invalid_content_type');
       }
 
       // Se retornou 400 (Bad Request), 405 (Method Not Allowed) ou 501 (Not Implemented) para Range GET,
       // tenta HEAD sem Range caso o proxy intermediário rejeite cabeçalhos Range.
       if (code == 400 || code == 405 || code == 501) {
         try {
-          streamedResponse.stream.listen((_) {}).cancel().catchError((_) {});
+          await _drainAndCancelStream(streamedResponse);
           final headReq = http.Request('HEAD', uri)
             ..headers.addAll({
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PlayerTV/1.0',
@@ -307,9 +378,13 @@ class SmartSourceResolver {
           final headRes = await httpClient.send(headReq).timeout(const Duration(seconds: 2));
           final headCode = headRes.statusCode;
           final headClHeader = headRes.headers['content-length'];
+          final headContentType = headRes.headers['content-type'];
           final isExplicitZeroHead = headClHeader != null && int.tryParse(headClHeader) == 0;
-          headRes.stream.listen((_) {}).cancel().catchError((_) {});
-          if (headCode >= 200 && headCode < 400 && !isExplicitZeroHead) {
+          await _drainAndCancelStream(headRes);
+          if (headCode >= 200 &&
+              headCode < 400 &&
+              !isExplicitZeroHead &&
+              !_isInvalidMediaContentType(headContentType, url)) {
             return _ProbeAttemptOutcome(ok: true, statusCode: headCode);
           }
           return _ProbeAttemptOutcome(ok: false, statusCode: headCode, errorKind: 'head_failed');
@@ -318,7 +393,7 @@ class SmartSourceResolver {
           return const _ProbeAttemptOutcome(ok: false, errorKind: 'network');
         }
       } else {
-        streamedResponse.stream.listen((_) {}).cancel().catchError((_) {});
+        await _drainAndCancelStream(streamedResponse);
       }
 
       // Status 200..399 confirmam recurso existente, exceto se Content-Length for explicitamente 0
@@ -595,48 +670,60 @@ class SmartSourceResolver {
 
     debugPrint('[SMART SOURCE] Iniciando resolução inteligente para episódio ID=${episode.id} (T${episode.seasonNumber}:E${episode.episodeNum}). ${candidates.length} candidatos gerados.');
 
-    for (var i = 0; i < candidates.length; i++) {
-      final candidateUrl = candidates[i];
-      if (alreadyFailedUrls != null && alreadyFailedUrls.contains(candidateUrl)) {
-        continue;
+    final sharedClient = probeClient ?? http.Client();
+    final ownsSharedClient = probeClient == null;
+    try {
+      for (var i = 0; i < candidates.length; i++) {
+        final candidateUrl = candidates[i];
+        if (alreadyFailedUrls != null && alreadyFailedUrls.contains(candidateUrl)) {
+          continue;
+        }
+        tested.add(candidateUrl);
+
+        final ext = candidateUrl.split('.').last.split('?').first.toLowerCase();
+        onProgressMessage?.call('Recuperando fonte do episódio... (Tentativa ${i + 1}/${candidates.length} - Formato ${ext.toUpperCase()})');
+
+        final outcome = await _probeUrlDetailed(candidateUrl, client: sharedClient, timeout: timeout);
+        outcomes.add(outcome);
+        if (outcome.ok) {
+          debugPrint('[SMART SOURCE] [SUCESSO] Fonte funcional validada na tentativa ${i + 1}: ${UrlSanitizer.sanitize(candidateUrl)}');
+          _putValidatedCache(cacheKey, candidateUrl);
+          return SmartSourceResult(
+            status: SmartSourceStatus.resolved,
+            workingUrl: candidateUrl,
+            containerExtension: ext,
+            attemptsCount: i + 1,
+            testedUrls: tested,
+            diagnosticMessage: 'Fonte validada com sucesso no formato ${ext.toUpperCase()}.',
+          );
+        }
       }
-      tested.add(candidateUrl);
 
-      final ext = candidateUrl.split('.').last.split('?').first.toLowerCase();
-      onProgressMessage?.call('Recuperando fonte do episódio... (Tentativa ${i + 1}/${candidates.length} - Formato ${ext.toUpperCase()})');
-
-      final outcome = await _probeUrlDetailed(candidateUrl, client: probeClient, timeout: timeout);
-      outcomes.add(outcome);
-      if (outcome.ok) {
-        debugPrint('[SMART SOURCE] [SUCESSO] Fonte funcional validada na tentativa ${i + 1}: ${UrlSanitizer.sanitize(candidateUrl)}');
-        _putValidatedCache(cacheKey, candidateUrl);
-        return SmartSourceResult(
-          status: SmartSourceStatus.resolved,
-          workingUrl: candidateUrl,
-          containerExtension: ext,
-          attemptsCount: i + 1,
-          testedUrls: tested,
-          diagnosticMessage: 'Fonte validada com sucesso no formato ${ext.toUpperCase()}.',
+      // Se todos os candidatos diretos falharam por ausência/404/conteúdo inválido (não por timeout/rede/5xx),
+      // verifica reindexação com identidade estrita
+      if (seriesId != null &&
+          seriesId > 0 &&
+          seriesName != null &&
+          _shouldAttemptReindexAfterProbes(outcomes)) {
+        onProgressMessage?.call('Verificando reindexação da série no catálogo...');
+        final reindexed = await tryRecoverReindexedEpisode(
+          catalogService: catalogService,
+          oldSeriesId: seriesId,
+          episode: episode,
+          seriesTitle: seriesName,
+          categoryId: categoryId,
+          probeClient: sharedClient,
+          timeout: timeout,
+          alreadyFailedUrls: alreadyFailedUrls,
         );
+        if (reindexed != null) {
+          _putValidatedCache(cacheKey, reindexed.workingUrl!);
+          return reindexed;
+        }
       }
-    }
-
-    // Se todos os candidatos diretos falharam, verifica reindexação com identidade estrita
-    if (seriesId != null && seriesId > 0 && seriesName != null) {
-      onProgressMessage?.call('Verificando reindexação da série no catálogo...');
-      final reindexed = await tryRecoverReindexedEpisode(
-        catalogService: catalogService,
-        oldSeriesId: seriesId,
-        episode: episode,
-        seriesTitle: seriesName,
-        categoryId: categoryId,
-        probeClient: probeClient,
-        timeout: timeout,
-        alreadyFailedUrls: alreadyFailedUrls,
-      );
-      if (reindexed != null) {
-        _putValidatedCache(cacheKey, reindexed.workingUrl!);
-        return reindexed;
+    } finally {
+      if (ownsSharedClient) {
+        sharedClient.close();
       }
     }
 
@@ -720,6 +807,7 @@ class SmartSourceResolver {
 
     final timeout = perProbeTimeout ??
         Duration(seconds: SettingsService.instance.smartSourceTimeoutSecs);
+    final infoTimeout = perProbeTimeout ?? const Duration(seconds: 8);
     final tested = <String>[];
     final outcomes = <_ProbeAttemptOutcome>[];
 
@@ -727,7 +815,7 @@ class SmartSourceResolver {
     onProgressMessage?.call('Verificando informações reais do filme no servidor...');
     XtreamVodInfo? vodInfo;
     try {
-      vodInfo = await catalogService.fetchVodInfo(movie.streamId, forceRefresh: true).timeout(timeout);
+      vodInfo = await catalogService.fetchVodInfo(movie.streamId, forceRefresh: true).timeout(infoTimeout);
     } catch (e) {
       PlayerDiagnostics.log(
         'SMART_SOURCE_VOD',
@@ -749,99 +837,109 @@ class SmartSourceResolver {
         ? vodInfo.containerExtension
         : movie.containerExtension;
 
-    if (!vodIdentityMismatch) {
-      final candidates = catalogService.buildVodStreamUrlsById(
-        movie.streamId,
-        extension: effectiveExt,
-        directSource: movie.directSource,
-      );
+    final sharedClient = probeClient ?? http.Client();
+    final ownsSharedClient = probeClient == null;
+    try {
+      if (!vodIdentityMismatch) {
+        final candidates = catalogService.buildVodStreamUrlsById(
+          movie.streamId,
+          extension: effectiveExt,
+          directSource: movie.directSource,
+        );
 
-      for (var i = 0; i < candidates.length; i++) {
-        final candidateUrl = candidates[i];
-        if (alreadyFailedUrls != null && alreadyFailedUrls.contains(candidateUrl)) {
-          continue;
-        }
-        tested.add(candidateUrl);
-        final ext = candidateUrl.split('.').last.split('?').first.toLowerCase();
-        onProgressMessage?.call('Testando fonte do filme... (Tentativa ${i + 1}/${candidates.length} - Formato ${ext.toUpperCase()})');
-
-        final outcome = await _probeUrlDetailed(candidateUrl, client: probeClient, timeout: timeout);
-        outcomes.add(outcome);
-        if (outcome.ok) {
-          debugPrint('[SMART SOURCE] [VOD SUCESSO] Fonte funcional validada: ${UrlSanitizer.sanitize(candidateUrl)}');
-          _putValidatedCache(cacheKey, candidateUrl);
-          return SmartSourceResult(
-            status: SmartSourceStatus.resolved,
-            workingUrl: candidateUrl,
-            containerExtension: ext,
-            recoveredSeriesId: movie.streamId,
-            attemptsCount: i + 1,
-            testedUrls: tested,
-            diagnosticMessage: 'Fonte do filme validada no formato ${ext.toUpperCase()}.',
-          );
-        }
-      }
-    }
-
-    // 2. Se todas as rotas do streamId antigo falharem (ou ID divergir do nome), procura filme reindexado com identidade estrita
-    if (SeriesIdentityVerifier.parseTitleParts(movie.name).canonicalBase.isNotEmpty) {
-      onProgressMessage?.call('Verificando se o filme foi reindexado no catálogo...');
-      XtreamVodStream? matched;
-
-      if (movie.categoryId.isNotEmpty && movie.categoryId != '0' && movie.categoryId != 'all') {
-        try {
-          final catMovies = await catalogService.fetchVodStreams(
-            categoryId: movie.categoryId,
-            forceRefresh: true,
-          );
-          matched = _findUnambiguousVodMatch(movie, catMovies);
-        } catch (e) {
-          PlayerDiagnostics.log(
-            'SMART_SOURCE_VOD',
-            'Falha ao buscar VODs da categoria ${movie.categoryId}: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}',
-          );
-        }
-      }
-
-      if (matched == null) {
-        try {
-          final allMovies = await catalogService.fetchVodStreams(
-            categoryId: 'all',
-            forceRefresh: true,
-          );
-          matched = _findUnambiguousVodMatch(movie, allMovies);
-        } catch (e) {
-          PlayerDiagnostics.log(
-            'SMART_SOURCE_VOD',
-            'Falha ao buscar catálogo completo VOD: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}',
-          );
-        }
-      }
-
-      if (matched != null) {
-        final matchedCandidates = catalogService.buildVodStreamUrls(matched);
-        for (final u in matchedCandidates) {
-          if (alreadyFailedUrls != null && alreadyFailedUrls.contains(u)) {
+        for (var i = 0; i < candidates.length; i++) {
+          final candidateUrl = candidates[i];
+          if (alreadyFailedUrls != null && alreadyFailedUrls.contains(candidateUrl)) {
             continue;
           }
-          tested.add(u);
-          final outcome = await _probeUrlDetailed(u, client: probeClient, timeout: timeout);
+          tested.add(candidateUrl);
+          final ext = candidateUrl.split('.').last.split('?').first.toLowerCase();
+          onProgressMessage?.call('Testando fonte do filme... (Tentativa ${i + 1}/${candidates.length} - Formato ${ext.toUpperCase()})');
+
+          final outcome = await _probeUrlDetailed(candidateUrl, client: sharedClient, timeout: timeout);
           outcomes.add(outcome);
           if (outcome.ok) {
-            final ext = u.split('.').last.split('?').first.toLowerCase();
-            debugPrint('[SMART SOURCE] [VOD REINDEX SUCESSO] Filme recuperado! Antigo ID=${movie.streamId}, Novo ID=${matched.streamId}: ${UrlSanitizer.sanitize(u)}');
-            _putValidatedCache(cacheKey, u);
+            debugPrint('[SMART SOURCE] [VOD SUCESSO] Fonte funcional validada: ${UrlSanitizer.sanitize(candidateUrl)}');
+            _putValidatedCache(cacheKey, candidateUrl);
             return SmartSourceResult(
               status: SmartSourceStatus.resolved,
-              workingUrl: u,
+              workingUrl: candidateUrl,
               containerExtension: ext,
-              recoveredSeriesId: matched.streamId,
-              attemptsCount: tested.length,
+              recoveredSeriesId: movie.streamId,
+              attemptsCount: i + 1,
               testedUrls: tested,
-              diagnosticMessage: 'Filme recuperado por reindexação no servidor (Novo ID: ${matched.streamId}).',
+              diagnosticMessage: 'Fonte do filme validada no formato ${ext.toUpperCase()}.',
             );
           }
         }
+      }
+
+      // 2. Se todas as rotas do streamId antigo falharem por 404/conteúdo inválido (ou ID divergir do nome),
+      // procura filme reindexado com identidade estrita (evita baixar catálogo inteiro em timeout/erro de rede transitório)
+      if ((vodIdentityMismatch || _shouldAttemptReindexAfterProbes(outcomes)) &&
+          SeriesIdentityVerifier.parseTitleParts(movie.name).canonicalBase.isNotEmpty) {
+        onProgressMessage?.call('Verificando se o filme foi reindexado no catálogo...');
+        XtreamVodStream? matched;
+
+        if (movie.categoryId.isNotEmpty && movie.categoryId != '0' && movie.categoryId != 'all') {
+          try {
+            final catMovies = await catalogService.fetchVodStreams(
+              categoryId: movie.categoryId,
+              forceRefresh: true,
+            );
+            matched = _findUnambiguousVodMatch(movie, catMovies);
+          } catch (e) {
+            PlayerDiagnostics.log(
+              'SMART_SOURCE_VOD',
+              'Falha ao buscar VODs da categoria ${movie.categoryId}: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}',
+            );
+          }
+        }
+
+        if (matched == null) {
+          try {
+            final allMovies = await catalogService.fetchVodStreams(
+              categoryId: 'all',
+              forceRefresh: true,
+            );
+            matched = _findUnambiguousVodMatch(movie, allMovies);
+          } catch (e) {
+            PlayerDiagnostics.log(
+              'SMART_SOURCE_VOD',
+              'Falha ao buscar catálogo completo VOD: ${UrlSanitizer.sanitizeErrorMessage(e.toString())}',
+            );
+          }
+        }
+
+        if (matched != null) {
+          final matchedCandidates = catalogService.buildVodStreamUrls(matched);
+          for (final u in matchedCandidates) {
+            if (alreadyFailedUrls != null && alreadyFailedUrls.contains(u)) {
+              continue;
+            }
+            tested.add(u);
+            final outcome = await _probeUrlDetailed(u, client: sharedClient, timeout: timeout);
+            outcomes.add(outcome);
+            if (outcome.ok) {
+              final ext = u.split('.').last.split('?').first.toLowerCase();
+              debugPrint('[SMART SOURCE] [VOD REINDEX SUCESSO] Filme recuperado! Antigo ID=${movie.streamId}, Novo ID=${matched.streamId}: ${UrlSanitizer.sanitize(u)}');
+              _putValidatedCache(cacheKey, u);
+              return SmartSourceResult(
+                status: SmartSourceStatus.resolved,
+                workingUrl: u,
+                containerExtension: ext,
+                recoveredSeriesId: matched.streamId,
+                attemptsCount: tested.length,
+                testedUrls: tested,
+                diagnosticMessage: 'Filme recuperado por reindexação no servidor (Novo ID: ${matched.streamId}).',
+              );
+            }
+          }
+        }
+      }
+    } finally {
+      if (ownsSharedClient) {
+        sharedClient.close();
       }
     }
 

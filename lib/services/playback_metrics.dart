@@ -26,6 +26,8 @@ class PlaybackMetrics {
   int _bufferingEventCount = 0;
   int _totalBufferingMs = 0;
   int _recoveryAttempts = 0;
+  int _connectionAttempts = 0;
+  String? _lastFailureReason;
   bool _firstFrameLogged = false;
 
   final String sessionId;
@@ -43,6 +45,8 @@ class PlaybackMetrics {
     _bufferingEventCount = 0;
     _totalBufferingMs = 0;
     _recoveryAttempts = 0;
+    _connectionAttempts = 0;
+    _lastFailureReason = null;
 
     final typeTag = _typeTag;
     final safeTitle = UrlSanitizer.sanitizeErrorMessage(title);
@@ -85,7 +89,7 @@ class PlaybackMetrics {
 
     debugPrint(
       '[LIVE_DIAG] [sess:$sessionId] [$_typeTag] PRIMEIRO QUADRO EXIBIDO: total=${totalElapsed}ms '
-      '(preparo=${initElapsed}ms | render=${renderElapsed}ms)',
+      '(preparo=${initElapsed}ms | render=${renderElapsed}ms | tentativas=$_connectionAttempts)',
     );
   }
 
@@ -145,9 +149,21 @@ class PlaybackMetrics {
     return totalRecoveryMs;
   }
 
+  /// Registra uma tentativa de conexão/abertura (sem expor credenciais ou URL completa)
+  void markConnectionAttempt(int attempt, {String? reason}) {
+    _connectionAttempts = attempt;
+    if (reason != null && reason.trim().isNotEmpty) {
+      _lastFailureReason = UrlSanitizer.sanitizeErrorMessage(reason);
+      debugPrint('[LIVE_DIAG] [sess:$sessionId] [$_typeTag] Tentativa #$attempt (motivo anterior: $_lastFailureReason)');
+    } else {
+      debugPrint('[LIVE_DIAG] [sess:$sessionId] [$_typeTag] Tentativa #$attempt iniciada');
+    }
+  }
+
   /// Registra erro de reprodução de forma segura
   void markError(dynamic error) {
     final safeErr = UrlSanitizer.sanitizeErrorMessage(error.toString());
+    _lastFailureReason = safeErr;
     debugPrint('[LIVE_DIAG] [sess:$sessionId] [$_typeTag] ERRO: $safeErr');
   }
 
@@ -163,6 +179,8 @@ class PlaybackMetrics {
   int get bufferingEventCount => _bufferingEventCount;
   int get totalBufferingMs => _totalBufferingMs;
   int get recoveryAttempts => _recoveryAttempts;
+  int get connectionAttempts => _connectionAttempts;
+  String? get lastFailureReason => _lastFailureReason;
   bool get hasFirstFrame => _firstFrameLogged;
 
   String get _typeTag {

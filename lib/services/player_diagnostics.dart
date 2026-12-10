@@ -149,6 +149,36 @@ class DiagnosticErrorDetails {
       shortUiMessage.contains('404') ||
       shortUiMessage.contains('não encontrado');
 
+  bool get isSocketTimeout => causeClass == 'SocketTimeoutException';
+
+  bool get isTimeoutError =>
+      causeClass == 'TimeoutException' ||
+      causeClass == 'SocketTimeoutException' ||
+      shortUiMessage.contains('Timeout');
+
+  /// Indica falhas transitórias de abertura (cold start DNS/TLS, socket timeout,
+  /// 5xx, reset de conexão, 403 de slot ainda fechando ou SourceError genérico)
+  /// nas quais uma nova tentativa controlada na mesma URL costuma resolver.
+  bool get isTransientStartupError {
+    if (exoPlayerHttpStatus == 401 || probeHttpStatus == 401) return false;
+    if (isResourceNotFound || isFormatOrContainerError) return false;
+    if (causeClass == 'CleartextNotPermittedException' ||
+        causeClass == 'HttpDataSource\$EmptyBodyResponseException') {
+      return false;
+    }
+    if (isSocketTimeout || isTimeoutError) return true;
+    if ((exoPlayerHttpStatus != null && exoPlayerHttpStatus! >= 500) ||
+        (probeHttpStatus != null && probeHttpStatus! >= 500)) {
+      return true;
+    }
+    if (exoPlayerHttpStatus == 403 || probeHttpStatus == 403) return true;
+    if (causeClass == 'HttpDataSource\$HttpDataSourceException' ||
+        causeClass == 'ExoPlaybackException\$SourceError') {
+      return true;
+    }
+    return false;
+  }
+
   bool get isFormatOrContainerError =>
       errorCode == 3001 ||
       errorCode == 3003 ||
@@ -393,6 +423,12 @@ class PlayerDiagnostics {
       causeClass = 'HttpDataSource\$InvalidResponseCodeException';
       causeMsg = 'Servidor de streaming com erro interno (HTTP ${probe?.statusCode})';
       shortUi = 'HTTP ${probe?.statusCode ?? '5xx'} (Erro interno no servidor)';
+    } else if (lower.contains('sockettimeoutexception') ||
+        lower.contains('connect timed out') ||
+        lower.contains('read timed out')) {
+      causeClass = 'SocketTimeoutException';
+      causeMsg = 'Tempo limite de conexão/leitura no socket durante abertura do fluxo (cold start ou servidor lento)';
+      shortUi = 'Timeout de conexão de rede (Servidor lento)';
     } else if (error is TimeoutException || lower.contains('timeoutexception') || lower.contains('tempo limite')) {
       causeClass = 'TimeoutException';
       causeMsg = 'O servidor não respondeu ou não iniciou o fluxo dentro do tempo limite';

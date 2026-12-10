@@ -9,9 +9,9 @@ class DeviceUtils {
   static bool? _mockIsPipSupported;
   static bool? _mockIsMultiWindowOrPip;
 
-  // Versão instalada real (padrão v1.2.22+25 com sincronização dinâmica via MainActivity)
-  static int _installedVersionCode = 25;
-  static String _installedVersionName = '1.2.22';
+  // Versão instalada real (padrão v1.2.23+26 com sincronização dinâmica via MainActivity)
+  static int _installedVersionCode = 26;
+  static String _installedVersionName = '1.2.23';
 
   /// Versão de build (versionCode) da aplicação instalada no dispositivo.
   static int get installedVersionCode => _installedVersionCode;

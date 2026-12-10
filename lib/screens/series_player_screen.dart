@@ -29,6 +29,10 @@ class SeriesPlayerScreen extends StatefulWidget {
   final Duration? initialPosition;
   final VideoPlayerController? testController;
   final bool seriesInfoIsFresh;
+  final VideoPlayerController Function(Uri url, Map<String, String> headers)? controllerFactory;
+  final Duration? retryBackoffOverride;
+  final Duration? initTimeoutOverride;
+  final Duration? bufferingWatchdogOverride;
 
   const SeriesPlayerScreen({
     super.key,
@@ -40,6 +44,10 @@ class SeriesPlayerScreen extends StatefulWidget {
     this.initialPosition,
     this.testController,
     this.seriesInfoIsFresh = false,
+    this.controllerFactory,
+    this.retryBackoffOverride,
+    this.initTimeoutOverride,
+    this.bufferingWatchdogOverride,
   });
 
   @override
@@ -85,6 +93,11 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
   bool _isHandlingError = false;
   bool _forceAwaitDispose = false;
   bool _isInitializingController = false;
+  bool _controllerInitStarted = false;
+  int _connectionAttempts = 0;
+  int _primaryTransientRetryCount = 0;
+  bool _watchdogRetryAttempted = false;
+  String? _activeConnectionUrl;
 
   Timer? _progressSaveTimer;
   Timer? _initialBufferingWatchdog;
@@ -378,14 +391,15 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
         _currentEpisode.directSource != _streamUrlsSourceDirect;
   }
 
-  Future<void> _disposeCurrentController() async {
+  Future<void> _disposeCurrentController({bool forceAwait = false}) async {
     _postPlaySeekTimer?.cancel();
     _postPlaySeekTimer = null;
     _initialBufferingWatchdog?.cancel();
     _syncPipState(false);
     _isInitializingController = false;
-    final shouldAwaitDispose = _forceAwaitDispose;
+    final shouldAwaitDispose = _forceAwaitDispose || _controllerInitStarted || forceAwait;
     _forceAwaitDispose = false;
+    _controllerInitStarted = false;
     final oldController = _controller;
     _controller = null;
     if (oldController != null) {
@@ -404,7 +418,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       if (nativePlayerCreated) {
         try {
           await oldController.dispose().timeout(
-            const Duration(milliseconds: 600),
+            const Duration(milliseconds: 1500),
             onTimeout: () {},
           );
         } catch (_) {}
@@ -538,6 +552,9 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     _failedStreamUrls.clear();
     _hydrationFuture = null;
     _hydratedRetryAttempted = false;
+    _primaryTransientRetryCount = 0;
+    _watchdogRetryAttempted = false;
+    _connectionAttempts = 0;
     _transient403RetryAttempted = false;
     _smartSourceConnectRetryAttempted = false;
     _smartSourceResolvedUrl = null;
@@ -583,13 +600,17 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
             forceRefresh: true,
             sessionEpoch: sessionEpoch,
           );
-          try {
-            await _hydrationFuture!.timeout(
-              const Duration(milliseconds: 2000),
-              onTimeout: () {},
-            );
-          } catch (_) {}
-          if (!mounted || sessionEpoch != _episodeSessionEpoch) return;
+          final hasUsableEpisodeMetadata = _currentEpisode.id > 0 &&
+              (_currentEpisode.containerExtension?.trim().isNotEmpty ?? false);
+          if (!hasUsableEpisodeMetadata) {
+            try {
+              await _hydrationFuture!.timeout(
+                const Duration(milliseconds: 1200),
+                onTimeout: () {},
+              );
+            } catch (_) {}
+            if (!mounted || sessionEpoch != _episodeSessionEpoch) return;
+          }
         }
       } catch (_) {}
     } else if (_activeSeriesId > 0 && !widget.seriesInfoIsFresh) {
@@ -622,44 +643,64 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     await _connectToUrl(_streamUrls[_currentUrlIndex], initialPosition: initialPosition);
   }
 
-  Future<void> _connectToUrl(String url, {Duration? initialPosition}) async {
+  Future<void> _connectToUrl(
+    String url, {
+    Duration? initialPosition,
+    String? statusMessage,
+  }) async {
     final epoch = ++_connectionEpoch;
+    _activeConnectionUrl = url;
     _isHandlingError = false;
     _postPlaySeekTimer?.cancel();
     _postPlaySeekTimer = null;
     _postPlaySeekFallbackDone = false;
     _wasControllerPlaying = false;
     await _disposeCurrentController();
-    if (!mounted || epoch != _connectionEpoch) return;
+    if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+
+    _connectionAttempts++;
+    _metrics.markConnectionAttempt(_connectionAttempts);
 
     setState(() {
       _isLoading = true;
       _errorMessage = null;
       _isBuffering = false;
+      if (statusMessage != null) {
+        _smartSourceStatusMessage = statusMessage;
+      }
     });
 
     final sanitizedUrl = UrlSanitizer.sanitize(url);
-    PlayerDiagnostics.log('REQUEST', 'Tipo=SERIE, ID=${_currentEpisode.id}, T${_currentEpisode.seasonNumber}:E${_currentEpisode.episodeNum} ("${_currentEpisode.title}"), Série="${widget.series.name}", Extensão="${_currentEpisode.containerExtension}", Rota=${_currentUrlIndex + 1}/${_streamUrls.length}');
+    final timeoutDuration = widget.initTimeoutOverride ?? const Duration(seconds: 25);
+    PlayerDiagnostics.log('REQUEST', 'Tipo=SERIE, ID=${_currentEpisode.id}, T${_currentEpisode.seasonNumber}:E${_currentEpisode.episodeNum} ("${_currentEpisode.title}"), Série="${widget.series.name}", Extensão="${_currentEpisode.containerExtension}", Rota=${_currentUrlIndex + 1}/${_streamUrls.length}, Tentativa=$_connectionAttempts');
     PlayerDiagnostics.log('MEDIA_ITEM', 'URL: $sanitizedUrl');
-    PlayerDiagnostics.log('PREPARE', 'Iniciando controller.initialize() [timeout=25s]');
+    PlayerDiagnostics.log('PREPARE', 'Iniciando controller.initialize() [timeout=${timeoutDuration.inSeconds}s]');
 
     final uri = Uri.parse(url);
-    final controller = VideoPlayerController.networkUrl(
-      uri,
-      videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
-      httpHeaders: const {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PlayerTV/1.0',
-      },
-    );
+    const headers = <String, String>{
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PlayerTV/1.0',
+    };
+    final controller = widget.controllerFactory != null
+        ? widget.controllerFactory!(uri, headers)
+        : VideoPlayerController.networkUrl(
+            uri,
+            videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+            httpHeaders: headers,
+          );
 
     _controller = controller;
     controller.addListener(_onControllerUpdate);
 
-    // Timeout de inicialização adequado para arquivos grandes de VOD/Séries (25 segundos)
-    const timeoutDuration = Duration(seconds: 25);
+    void disposeOrphanIfStale() {
+      controller.removeListener(_onControllerUpdate);
+      if (_controller != controller || !mounted || _isExiting) {
+        unawaited(controller.dispose().catchError((_) {}));
+      }
+    }
 
     try {
       _isInitializingController = true;
+      _controllerInitStarted = true;
       try {
         await controller.initialize().timeout(timeoutDuration);
       } finally {
@@ -668,7 +709,10 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
         }
       }
 
-      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
+      if (!mounted || epoch != _connectionEpoch || _controller != controller || _isExiting) {
+        disposeOrphanIfStale();
+        return;
+      }
 
       _metrics.markConnectionEstablished();
       _metrics.markPlayerInitialized();
@@ -676,10 +720,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       final detectedDur = controller.value.duration;
       PlayerDiagnostics.log('STATE', 'STATE_READY | Duração: ${PlaybackProgressService.formatDuration(detectedDur)} | Resolução: ${controller.value.size.width.toInt()}x${controller.value.size.height.toInt()}');
 
-      // 1. Inicia o watchdog de buffer inicial
-      _startInitialBufferingWatchdog(epoch);
-
-      // 2. Aplica seekTo ANTES de play() para que o ExoPlayer já faça buffer direto na posição salva
+      // 1. Aplica seekTo ANTES de play() para que o ExoPlayer já faça buffer direto na posição salva
       Duration effectiveTarget = Duration.zero;
       if (initialPosition != null && initialPosition > Duration.zero) {
         Duration target = initialPosition;
@@ -698,6 +739,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
             await controller.seekTo(target).timeout(const Duration(seconds: 6));
             debugPrint('[SERIES PLAYER] [SEEK] seekTo concluído com sucesso para ${PlaybackProgressService.formatDuration(target)}.');
           } catch (seekError) {
+            _seekAttempted = false;
             debugPrint('[SERIES PLAYER] [SEEK] Aviso: falha ao buscar ponto salvo ($seekError). Reproduzindo do início.');
           } finally {
             _isSeekingToInitial = false;
@@ -705,11 +747,20 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
         }
       }
 
-      // 3. Aciona play() após posicionar o cursor inicial
-      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
+      // 2. Aciona play() após posicionar o cursor inicial
+      if (!mounted || epoch != _connectionEpoch || _controller != controller || _isExiting) {
+        disposeOrphanIfStale();
+        return;
+      }
       await controller.play();
-      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
+      if (!mounted || epoch != _connectionEpoch || _controller != controller || _isExiting) {
+        disposeOrphanIfStale();
+        return;
+      }
       PlayerDiagnostics.log('PLAY', 'controller.play() acionado (playWhenReady=true)');
+
+      // 3. Inicia o watchdog de buffer inicial APÓS seekTo() + play() concluírem
+      _startInitialBufferingWatchdog(epoch, initialPosition: initialPosition);
 
       _syncPipState(true);
       DeviceUtils.setKeepScreenOn(true, force: true);
@@ -725,6 +776,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       if (mounted && epoch == _connectionEpoch && _controller == controller) {
         setState(() {
           _isLoading = false;
+          _smartSourceStatusMessage = null;
           _errorMessage = null;
         });
       }
@@ -732,13 +784,19 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       if (!mounted ||
           epoch != _connectionEpoch ||
           _controller != controller ||
-          _isHandlingError) {
+          _isHandlingError ||
+          _isExiting) {
+        disposeOrphanIfStale();
         return;
       }
       _isHandlingError = true;
-      _forceAwaitDispose = e is TimeoutException;
-      _failedStreamUrls.add(url);
-      await _handleConnectionError(e, epoch: epoch, initialPosition: initialPosition);
+      _forceAwaitDispose = true;
+      await _handleConnectionError(
+        e,
+        epoch: epoch,
+        initialPosition: initialPosition,
+        failedUrl: url,
+      );
     }
   }
 
@@ -771,23 +829,29 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     Object e, {
     required int epoch,
     Duration? initialPosition,
+    String? failedUrl,
   }) async {
     if (!mounted || epoch != _connectionEpoch || _isExiting) return;
 
+    final effectiveFailedUrl = failedUrl ?? _activeConnectionUrl;
     final quickDetails = PlayerDiagnostics.analyzeError(e);
 
     final isPluginUnavailable =
         e is UnimplementedError || e.toString().contains('MissingPluginException');
-    final isTimeout = e is TimeoutException ||
-        quickDetails.causeClass == 'TimeoutException' ||
-        quickDetails.shortUiMessage.contains('Timeout');
+    final isTimeout = e is TimeoutException || quickDetails.isTimeoutError;
     final isAuthOrForbidden = quickDetails.isAuthOrForbidden;
+    final isHttp401 = quickDetails.exoPlayerHttpStatus == 401 ||
+        quickDetails.probeHttpStatus == 401;
     final isHttp403 = quickDetails.exoPlayerHttpStatus == 403 ||
         quickDetails.probeHttpStatus == 403;
+    final isTransientPrimaryFailure =
+        isTimeout || quickDetails.isTransientStartupError;
 
     PlayerDiagnostics.logDiagnosticDetails(quickDetails);
 
     if (isPluginUnavailable) {
+      _controllerInitStarted = false;
+      _forceAwaitDispose = false;
       await _disposeCurrentController();
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
       _metrics.markError(quickDetails.shortUiMessage);
@@ -805,23 +869,96 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     if (_smartSourceResolvedUrl != null &&
         !_smartSourceConnectRetryAttempted &&
         !_isExiting &&
-        quickDetails.exoPlayerHttpStatus != 401) {
+        !isHttp401) {
       _smartSourceConnectRetryAttempted = true;
       PlayerDiagnostics.log(
         'RETRY_ROUTE',
         'Repetindo conexão limpa na URL validada pelo Smart Source após breve pausa.',
       );
-      await _disposeCurrentController();
-      await Future.delayed(const Duration(milliseconds: 700));
+      await _disposeCurrentController(forceAwait: true);
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 700));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
       await _connectToUrl(
         _smartSourceResolvedUrl!,
         initialPosition: initialPosition,
+        statusMessage: 'Reconectando ao servidor...',
       );
       return;
     }
 
-    // 0b. Em HTTP 403 transitório (sessão/socket anterior ainda fechando no servidor),
+    // 0a-bis. Se a hidratação em background já atualizou os metadados do episódio
+    // (ex.: stub do Continuar Assistindo com ID/extensão antigos trocado pelo episódio real),
+    // prioriza imediatamente a URL fresca antes de repetir a URL antiga/obsoleta.
+    if (!isAuthOrForbidden &&
+        !_hydratedRetryAttempted &&
+        !_isExiting &&
+        _hasEpisodeMetadataChangedFromStreamUrls()) {
+      _hydratedRetryAttempted = true;
+      if (effectiveFailedUrl != null && effectiveFailedUrl.isNotEmpty) {
+        _failedStreamUrls.add(effectiveFailedUrl);
+      }
+      final refreshedUrls = _buildPriorityUrls(_currentEpisode)
+          .where((u) => !_failedStreamUrls.contains(u))
+          .toList();
+      if (refreshedUrls.isNotEmpty) {
+        _streamUrls = refreshedUrls;
+        _currentUrlIndex = 0;
+        _primaryTransientRetryCount = 0;
+        _recordStreamUrlsSource(_currentEpisode);
+        await _disposeCurrentController(forceAwait: true);
+        if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+        PlayerDiagnostics.log(
+          'RETRY_ROUTE',
+          'Hidratação já retornou episódio atualizado (ID=${_currentEpisode.id}, ext=${_currentEpisode.containerExtension}); conectando diretamente na rota fresca.',
+        );
+        await _connectToUrl(_streamUrls[0], initialPosition: initialPosition);
+        return;
+      }
+    }
+
+    // 0b. Retry silencioso e automático na 1ª/2ª falha transitória (cold start DNS/TLS,
+    // SocketTimeout de 8s do ExoPlayer, 5xx, reset de socket ou 403 de slot fechando)
+    // ANTES de invalidar a URL principal ou cascatear para extensões erradas.
+    if (_smartSourceResolvedUrl == null &&
+        !isHttp401 &&
+        isTransientPrimaryFailure &&
+        _primaryTransientRetryCount < 2 &&
+        !_isExiting &&
+        _streamUrls.isNotEmpty) {
+      _primaryTransientRetryCount++;
+      if (isHttp403) {
+        _transient403RetryAttempted = true;
+      }
+      final retryUrl = effectiveFailedUrl ??
+          _streamUrls[_currentUrlIndex.clamp(0, _streamUrls.length - 1)];
+      final backoff = widget.retryBackoffOverride ??
+          Duration(milliseconds: _primaryTransientRetryCount == 1 ? 600 : 1200);
+      PlayerDiagnostics.log(
+        'RETRY_PRIMARY',
+        'Retry automático #$_primaryTransientRetryCount no episódio após falha transitória: ${quickDetails.shortUiMessage}',
+      );
+      _metrics.markRecoveryStart(_primaryTransientRetryCount);
+      await _disposeCurrentController(forceAwait: true);
+      if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+      setState(() {
+        _isLoading = true;
+        _smartSourceStatusMessage = 'Reconectando ao servidor...';
+      });
+      await Future.delayed(backoff);
+      if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+      await _connectToUrl(
+        retryUrl,
+        initialPosition: initialPosition,
+        statusMessage: 'Reconectando ao servidor...',
+      );
+      return;
+    }
+
+    if (effectiveFailedUrl != null && effectiveFailedUrl.isNotEmpty) {
+      _failedStreamUrls.add(effectiveFailedUrl);
+    }
+
+    // 0c. Em HTTP 403 transitório (sessão/socket anterior ainda fechando no servidor),
     // aguarda brevemente e tenta a mesma URL uma única vez sem alternar extensões.
     if (_smartSourceResolvedUrl == null &&
         isHttp403 &&
@@ -834,20 +971,21 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
         'RETRY_ROUTE',
         'HTTP 403 transitório; aguardando fechamento da conexão anterior para tentar novamente a mesma URL.',
       );
-      await _disposeCurrentController();
-      await Future.delayed(const Duration(milliseconds: 900));
+      await _disposeCurrentController(forceAwait: true);
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 900));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
-      await _connectToUrl(retryUrl, initialPosition: initialPosition);
+      await _connectToUrl(
+        retryUrl,
+        initialPosition: initialPosition,
+        statusMessage: 'Reconectando ao servidor...',
+      );
       return;
     }
 
     // REGRA DE SEGURANÇA E CONTINGÊNCIA:
     // 1. Nunca tentar rotas alternativas em erros de autenticação ou permissão (HTTP 401/403).
-    // 2. Não tentar rotas alternativas para timeouts de rede puros (25s watchdog ou host inalcançável).
-    // 3. Para qualquer falha de reprodução (Source error, 404, container/codec incompatível, EOF, conexão resetada):
-    //    se existirem URLs alternativas na lista, encerra o player anterior e avança sem sondagem paralela.
+    // 2. Após esgotar retries na rota principal, tenta rotas alternativas da lista antes do Smart Source.
     final canTryAlternative = !isAuthOrForbidden &&
-        !isTimeout &&
         (_currentUrlIndex + 1 < _streamUrls.length);
 
     if (canTryAlternative) {
@@ -857,8 +995,8 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
         'Avançando para URL de contingência ${_currentUrlIndex + 1}/${_streamUrls.length} devido a erro: ${quickDetails.technicalSummary}',
       );
 
-      await _disposeCurrentController();
-      await Future.delayed(const Duration(milliseconds: 150));
+      await _disposeCurrentController(forceAwait: true);
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 150));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
 
       await _connectToUrl(_streamUrls[_currentUrlIndex], initialPosition: initialPosition);
@@ -900,7 +1038,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
           _streamUrls = refreshedUrls;
           _currentUrlIndex = 0;
           _recordStreamUrlsSource(_currentEpisode);
-          await _disposeCurrentController();
+          await _disposeCurrentController(forceAwait: true);
           if (!mounted || epoch != _connectionEpoch || _isExiting) return;
           PlayerDiagnostics.log(
             'RETRY_ROUTE',
@@ -915,11 +1053,10 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     // Se esgotou as rotas imediatas sem sucesso, tenta a recuperação profunda SmartSourceResolver
     if (!_smartSourceAttempted &&
         SettingsService.instance.enableSmartSource &&
-        !isAuthOrForbidden &&
-        !isTimeout) {
+        !isAuthOrForbidden) {
       final epEpochAtResolve = _episodeSessionEpoch;
       _smartSourceAttempted = true;
-      await _disposeCurrentController();
+      await _disposeCurrentController(forceAwait: true);
       if (!mounted ||
           epoch != _connectionEpoch ||
           epEpochAtResolve != _episodeSessionEpoch ||
@@ -1003,7 +1140,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
           'SMART_SOURCE',
           'Fonte resolvida com sucesso: ${UrlSanitizer.sanitize(workingUrl)}',
         );
-        await Future.delayed(const Duration(milliseconds: 350));
+        await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 350));
         if (!mounted ||
             epoch != _connectionEpoch ||
             epEpochAtResolve != _episodeSessionEpoch ||
@@ -1015,18 +1152,19 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       }
 
       // Antes de exibir erro definitivo ao usuário no 1º clique, realiza 1 recarga automática de sessão completa
-      // (equivalente ao 2º clique / botão Tentar novamente) após liberar completamente os sockets.
+      // caso ainda não tenham ocorrido retries transitórios na rota principal.
       if (!_autoSessionReloadAttempted &&
           !_isExiting &&
           !isPluginUnavailable &&
-          quickDetails.exoPlayerHttpStatus != 401) {
+          !isHttp401 &&
+          _primaryTransientRetryCount == 0) {
         _autoSessionReloadAttempted = true;
         PlayerDiagnostics.log(
           'RETRY_ROUTE',
           'Acionando recarga automática completa do episódio no 1º clique após falha do Smart Source.',
         );
-        await _disposeCurrentController();
-        await Future.delayed(const Duration(milliseconds: 500));
+        await _disposeCurrentController(forceAwait: true);
+        await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 500));
         if (!mounted || epoch != _connectionEpoch || _isExiting) return;
         await _initCurrentEpisode(
           initialPosition: initialPosition,
@@ -1046,22 +1184,20 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       return;
     }
 
-    await _disposeCurrentController();
+    await _disposeCurrentController(forceAwait: true);
     if (!mounted || epoch != _connectionEpoch || _isExiting) return;
 
-    // Antes de exibir erro definitivo ao usuário no 1º clique (ex.: HTTP 403 persistente por socket da tela anterior,
-    // ou falha transitória de abertura), realiza 1 recarga automática de sessão completa (exceto HTTP 401 ou timeout de 25s).
     if (!_autoSessionReloadAttempted &&
         !_isExiting &&
         !isPluginUnavailable &&
-        !isTimeout &&
-        quickDetails.exoPlayerHttpStatus != 401) {
+        !isHttp401 &&
+        _primaryTransientRetryCount == 0) {
       _autoSessionReloadAttempted = true;
       PlayerDiagnostics.log(
         'RETRY_ROUTE',
         'Acionando recarga automática completa do episódio no 1º clique antes de exibir erro na tela.',
       );
-      await Future.delayed(const Duration(milliseconds: 500));
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 500));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
       await _initCurrentEpisode(
         initialPosition: initialPosition,
@@ -1071,7 +1207,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     }
 
     // Diagnóstico final definitivo quando todas as alternativas falharam ou em erro de auth/timeout
-    final probe = _streamUrls.isNotEmpty
+    final probe = (widget.controllerFactory == null && _streamUrls.isNotEmpty)
         ? await PlayerDiagnostics.probeStreamUrl(
             _streamUrls[_currentUrlIndex.clamp(0, _streamUrls.length - 1)],
           )
@@ -1099,21 +1235,36 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
     });
   }
 
-  void _startInitialBufferingWatchdog(int epoch) {
+  void _startInitialBufferingWatchdog(int epoch, {Duration? initialPosition}) {
     _initialBufferingWatchdog?.cancel();
-    _initialBufferingWatchdog = Timer(const Duration(seconds: 25), () {
-      if (!mounted || epoch != _connectionEpoch) return;
+    final watchdogTimeout = widget.bufferingWatchdogOverride ?? const Duration(seconds: 25);
+    _initialBufferingWatchdog = Timer(watchdogTimeout, () async {
+      if (!mounted || epoch != _connectionEpoch || _isExiting) return;
       final c = _controller;
       if (c != null &&
           !_metrics.hasFirstFrame &&
           (_isLoading || _isBuffering || (c.value.position <= Duration.zero && !c.value.isPlaying) || (_seekAttempted && c.value.isBuffering))) {
-        debugPrint('[SERIES PLAYER WATCHDOG] Tempo limite de buffer inicial excedido (25s sem reprodução). Pos: ${c.value.position}, isPlaying: ${c.value.isPlaying}, isBuffering: ${c.value.isBuffering}');
+        debugPrint('[SERIES PLAYER WATCHDOG] Tempo limite de buffer inicial excedido (${watchdogTimeout.inSeconds}s sem reprodução). Pos: ${c.value.position}, isPlaying: ${c.value.isPlaying}, isBuffering: ${c.value.isBuffering}');
         _initialBufferingWatchdog?.cancel();
-        _disposeCurrentController();
-        if (mounted && epoch == _connectionEpoch) {
+        if (!_watchdogRetryAttempted && _streamUrls.isNotEmpty) {
+          _watchdogRetryAttempted = true;
+          final retryUrl = _activeConnectionUrl ?? _streamUrls[_currentUrlIndex.clamp(0, _streamUrls.length - 1)];
+          _metrics.markRecoveryStart(_connectionAttempts + 1);
+          await _disposeCurrentController(forceAwait: true);
+          if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+          await _connectToUrl(
+            retryUrl,
+            initialPosition: _resumptionTarget ?? initialPosition,
+            statusMessage: 'Reconectando ao servidor...',
+          );
+          return;
+        }
+        await _disposeCurrentController(forceAwait: true);
+        if (mounted && epoch == _connectionEpoch && !_isExiting) {
           setState(() {
             _isLoading = false;
             _isBuffering = false;
+            _smartSourceStatusMessage = null;
             _errorMessage = 'O fluxo de vídeo não iniciou a reprodução a tempo (tempo limite de buffer excedido). Tente novamente.';
           });
         }
@@ -1144,15 +1295,21 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
       PlayerDiagnostics.log('STATE', 'hasError=true, pos=${c.value.position}, isPlaying=${c.value.isPlaying}, isBuffering=${c.value.isBuffering}');
       _metrics.markError(details.shortUiMessage);
 
-      if (_currentUrlIndex >= 0 && _currentUrlIndex < _streamUrls.length) {
-        _failedStreamUrls.add(_streamUrls[_currentUrlIndex]);
-      }
       final effectiveResumption = _resumptionTarget ?? (c.value.position > Duration.zero ? c.value.position : null);
+      final failedUrl = _activeConnectionUrl ??
+          (_currentUrlIndex >= 0 && _currentUrlIndex < _streamUrls.length
+              ? _streamUrls[_currentUrlIndex]
+              : null);
       if (_currentUrlIndex + 1 < _streamUrls.length) {
         PlayerDiagnostics.log('RETRY_ROUTE', 'Erro assíncrono no controller; tentando URL de contingência ${_currentUrlIndex + 1}.');
       }
       if (!_isExiting) {
-        _handleConnectionError(errorDesc, epoch: _connectionEpoch, initialPosition: effectiveResumption);
+        _handleConnectionError(
+          errorDesc,
+          epoch: _connectionEpoch,
+          initialPosition: effectiveResumption,
+          failedUrl: failedUrl,
+        );
         return;
       }
 
@@ -1556,7 +1713,7 @@ class _SeriesPlayerScreenState extends State<SeriesPlayerScreen>
           coverUrl: _currentEpisode.cover ?? widget.series.cover,
           badgeText: 'SÉRIE',
           isSeriesEpisode: true,
-          loadingMessage: _smartSourceStatusMessage ?? 'Carregando episódio...',
+          loadingMessage: _smartSourceStatusMessage ?? 'Conectando...',
           fitMode: _fitMode,
           onFitModeChanged: (mode) => setState(() => _fitMode = mode),
           onTogglePlayPause: _togglePlayPause,

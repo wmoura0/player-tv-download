@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/favorite_item.dart';
 import '../models/xtream_catalog.dart';
@@ -92,34 +93,58 @@ class _VodDetailScreenState extends State<VodDetailScreen> {
   }
 
   Future<void> _loadDetailsAndProgress() async {
-    final syncFuture = widget.accountKey.trim().isNotEmpty
-        ? CloudProgressSyncService.instance
+    // 1. Lê progresso local imediatamente (nunca bloquear UI atrás de rede/nuvem)
+    final localProgress = await _progressService.getProgress(
+      accountKey: widget.accountKey,
+      streamId: widget.movie.streamId,
+    );
+    if (mounted) {
+      setState(() {
+        _savedProgress = localProgress;
+      });
+    }
+
+    // 2. Pré-aquece get_vod_info em paralelo sem bloquear o clique rápido no botão Assistir
+    final infoFuture = widget.catalogService
+        .fetchVodInfo(widget.movie.streamId)
+        .then<XtreamVodInfo?>((info) => info)
+        .catchError((_) => null);
+
+    unawaited(
+      infoFuture.then((info) {
+        if (!mounted || info == null) return;
+        setState(() {
+          _detailedInfo = info;
+        });
+      }),
+    );
+
+    // 3. Sincronização na nuvem roda em segundo plano e atualiza o progresso só se trouxer novidade
+    if (widget.accountKey.trim().isNotEmpty) {
+      unawaited(
+        CloudProgressSyncService.instance
             .syncAccount(
               widget.accountKey,
               progressService: _progressService,
             )
             .timeout(const Duration(seconds: 3), onTimeout: () => false)
             .catchError((_) => false)
-        : Future<bool>.value(false);
-
-    final infoFuture = widget.catalogService
-        .fetchVodInfo(widget.movie.streamId)
-        .then<XtreamVodInfo?>((info) => info)
-        .catchError((_) => null);
-
-    await syncFuture;
-    final progress = await _progressService.getProgress(
-      accountKey: widget.accountKey,
-      streamId: widget.movie.streamId,
-    );
-    final info = await infoFuture;
-
-    if (mounted) {
-      setState(() {
-        _savedProgress = progress;
-        _detailedInfo = info;
-      });
+            .then((changed) async {
+          if (!changed || !mounted) return;
+          final refreshed = await _progressService.getProgress(
+            accountKey: widget.accountKey,
+            streamId: widget.movie.streamId,
+          );
+          if (mounted) {
+            setState(() {
+              _savedProgress = refreshed;
+            });
+          }
+        }),
+      );
     }
+
+    await infoFuture;
   }
 
   void _startPlayback({required bool fromBeginning}) async {

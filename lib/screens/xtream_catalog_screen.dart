@@ -200,16 +200,17 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
 
   String _searchQuery = '';
   final _searchController = TextEditingController();
-  Timer? _seriesSearchDebounce;
-  int _seriesSearchGeneration = 0;
-  List<XtreamSeriesItem>? _globalSeriesSearchResults;
-  bool _isGlobalSeriesSearching = false;
-  String? _categoryBeforeSeriesSearch;
+  Timer? _globalSearchDebounce;
+  int _globalSearchGeneration = 0;
+  List<dynamic>? _globalCatalogSearchResults;
+  bool _isGlobalCatalogSearching = false;
+  String? _globalSearchError;
+  String? _categoryBeforeGlobalSearch;
 
   // Cache de memoização de _filteredItems (evita O(N) em cada rebuild)
   List<dynamic>? _memoFilteredItems;
   List<dynamic>? _memoSourceItems;
-  List<XtreamSeriesItem>? _memoGlobalSeries;
+  List<dynamic>? _memoGlobalSearchResults;
   String _memoQuery = '';
   String _memoCatId = '';
   String _memoRestrictionSig = '';
@@ -347,8 +348,8 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
   void dispose() {
     AppToastService.instance.dismiss();
     _connectionGeneration++;
-    _seriesSearchGeneration++;
-    _seriesSearchDebounce?.cancel();
+    _globalSearchGeneration++;
+    _globalSearchDebounce?.cancel();
     DeviceUtils.updateScreenKeepAlive(shouldKeepOn: false, immediate: true);
     DeviceUtils.setPipState(enabled: false);
     DeviceUtils.isPipMode.removeListener(_onPipModeChanged);
@@ -358,7 +359,6 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     HiddenCategoriesService.instance.removeListener(_onHiddenCategoriesChanged);
     PinService.instance.removeListener(_onRestrictionStateChanged);
     UserProfileService.instance.removeListener(_onRestrictionStateChanged);
-    _seriesSearchDebounce?.cancel();
     _searchController.dispose();
     _channelScrollController.dispose();
     _gridScrollController.dispose();
@@ -379,11 +379,14 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     _memoFilteredItems = null;
   }
 
+  bool get _supportsGlobalTabSearch =>
+      _currentType == XtreamCatalogType.movies ||
+      _currentType == XtreamCatalogType.series;
+
   void _onRestrictionStateChanged() {
     if (!mounted) return;
     _invalidateMemoizedFilter();
-    if (_currentType == XtreamCatalogType.series &&
-        _searchQuery.trim().isNotEmpty) {
+    if (_supportsGlobalTabSearch && _searchQuery.trim().isNotEmpty) {
       _onSearchChanged(_searchQuery);
     } else {
       setState(() {});
@@ -412,6 +415,9 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
         _selectedCategoryId = 'all';
         _loadItemsForCategory('all');
       }
+    } else if (_supportsGlobalTabSearch && _searchQuery.trim().isNotEmpty) {
+      _onSearchChanged(_searchQuery);
+      return;
     }
     setState(() {});
   }
@@ -815,14 +821,65 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     }
   }
 
+  Set<String> _globalSearchRestrictedCategoryIds() {
+    final out = <String>{..._restrictedCategoryIds()};
+    if (!PinService.instance.isPinSet ||
+        UserProfileService.instance.currentProfile.isKids) {
+      for (final c in _categories) {
+        if (c.id == 'all' || c.id == 'favorites') continue;
+        if (XtreamCatalogScreen.isAdultCategory(c.name) ||
+            PinService.instance.isAdultCategory(c.name)) {
+          out.add(c.id);
+        }
+      }
+    }
+    return out;
+  }
+
+  static String _normalizeSearchText(String text) {
+    return SeriesIdentityVerifier.stripDiacritics(text)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^\p{L}\p{N}\s]+', unicode: true), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  List<XtreamVodStream> _filterVodListGlobally(
+    Iterable<XtreamVodStream> source,
+    String query, {
+    required Set<String> restrictedCatIds,
+  }) {
+    final normQ = _normalizeSearchText(query);
+    if (normQ.isEmpty) return const [];
+
+    final isKids = UserProfileService.instance.currentProfile.isKids;
+    final prefixMatches = <XtreamVodStream>[];
+    final containsMatches = <XtreamVodStream>[];
+    final seenIds = <int>{};
+
+    for (final m in source) {
+      if (m.streamId <= 0 || !seenIds.add(m.streamId)) continue;
+      if (restrictedCatIds.contains(m.categoryId)) continue;
+      if (isKids && XtreamCatalogScreen.isAdultCategory(m.name)) continue;
+      final normName = _normalizeSearchText(m.name);
+      if (normName.startsWith(normQ)) {
+        prefixMatches.add(m);
+      } else if (normName.contains(normQ)) {
+        containsMatches.add(m);
+      }
+    }
+    return [...prefixMatches, ...containsMatches];
+  }
+
   List<XtreamSeriesItem> _filterSeriesListGlobally(
     Iterable<XtreamSeriesItem> source,
     String query, {
     required Set<String> restrictedCatIds,
   }) {
-    final normQ = SeriesIdentityVerifier.stripDiacritics(query).toLowerCase().trim();
+    final normQ = _normalizeSearchText(query);
     if (normQ.isEmpty) return const [];
 
+    final isKids = UserProfileService.instance.currentProfile.isKids;
     final prefixMatches = <XtreamSeriesItem>[];
     final containsMatches = <XtreamSeriesItem>[];
     final seenIds = <int>{};
@@ -830,7 +887,8 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     for (final s in source) {
       if (s.seriesId <= 0 || !seenIds.add(s.seriesId)) continue;
       if (restrictedCatIds.contains(s.categoryId)) continue;
-      final normName = SeriesIdentityVerifier.stripDiacritics(s.name).toLowerCase();
+      if (isKids && XtreamCatalogScreen.isAdultCategory(s.name)) continue;
+      final normName = _normalizeSearchText(s.name);
       if (normName.startsWith(normQ)) {
         prefixMatches.add(s);
       } else if (normName.contains(normQ)) {
@@ -843,23 +901,26 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
   void _onSearchChanged(String rawQuery) {
     final trimmed = rawQuery.trim();
 
-    if (_currentType != XtreamCatalogType.series) {
+    if (!_supportsGlobalTabSearch) {
       setState(() {
         _searchQuery = rawQuery;
       });
       return;
     }
 
-    // Pesquisa global em TODAS as séries (independente da categoria atual), com debounce e geração
+    // Pesquisa global em TODOS os filmes (aba Filmes) ou TODAS as séries (aba Séries),
+    // preservando a categoria selecionada sem misturar tipos de conteúdo.
     if (trimmed.isEmpty) {
-      _seriesSearchDebounce?.cancel();
-      _seriesSearchGeneration++;
-      final restoredCat = _categoryBeforeSeriesSearch;
-      _categoryBeforeSeriesSearch = null;
+      _globalSearchDebounce?.cancel();
+      _globalSearchGeneration++;
+      final restoredCat = _categoryBeforeGlobalSearch;
+      _categoryBeforeGlobalSearch = null;
+      _invalidateMemoizedFilter();
       setState(() {
         _searchQuery = '';
-        _globalSeriesSearchResults = null;
-        _isGlobalSeriesSearching = false;
+        _globalCatalogSearchResults = null;
+        _isGlobalCatalogSearching = false;
+        _globalSearchError = null;
         if (restoredCat != null && restoredCat != _selectedCategoryId) {
           _selectedCategoryId = restoredCat;
         }
@@ -867,47 +928,81 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
       return;
     }
 
-    _categoryBeforeSeriesSearch ??= _selectedCategoryId;
-    final restricted = _restrictedCategoryIds();
-    final cachedAll = _service?.cachedAllSeries;
-    final seedSource = cachedAll ?? _service?.getAllCachedSeriesUnionSync() ?? const <XtreamSeriesItem>[];
-    final interim = _filterSeriesListGlobally(
-      seedSource,
-      trimmed,
-      restrictedCatIds: restricted,
-    );
+    _categoryBeforeGlobalSearch ??= _selectedCategoryId;
+    final restricted = _globalSearchRestrictedCategoryIds();
+    final bool isMovies = _currentType == XtreamCatalogType.movies;
 
+    final List<dynamic>? cachedAll = isMovies
+        ? _service?.cachedAllVodStreams
+        : _service?.cachedAllSeries;
+    final List<dynamic> interim = isMovies
+        ? _filterVodListGlobally(
+            _service?.cachedAllVodStreams ??
+                _service?.getAllCachedVodUnionSync() ??
+                const <XtreamVodStream>[],
+            trimmed,
+            restrictedCatIds: restricted,
+          )
+        : _filterSeriesListGlobally(
+            _service?.cachedAllSeries ??
+                _service?.getAllCachedSeriesUnionSync() ??
+                const <XtreamSeriesItem>[],
+            trimmed,
+            restrictedCatIds: restricted,
+          );
+
+    _invalidateMemoizedFilter();
+    _resetContentScrollToTop();
     setState(() {
       _searchQuery = rawQuery;
-      _globalSeriesSearchResults = interim;
-      _isGlobalSeriesSearching = _service != null && cachedAll == null;
+      _globalCatalogSearchResults = interim;
+      _globalSearchError = null;
+      _isGlobalCatalogSearching = _service != null && cachedAll == null;
     });
 
     if (_service == null || cachedAll != null) return;
 
-    _seriesSearchDebounce?.cancel();
-    final gen = ++_seriesSearchGeneration;
-    _seriesSearchDebounce = Timer(const Duration(milliseconds: 250), () async {
-      if (!mounted || gen != _seriesSearchGeneration) return;
+    _globalSearchDebounce?.cancel();
+    final gen = ++_globalSearchGeneration;
+    _globalSearchDebounce = Timer(const Duration(milliseconds: 250), () async {
+      if (!mounted || gen != _globalSearchGeneration) return;
       try {
-        final allSeries = await _service!.fetchSeries(categoryId: 'all');
-        if (!mounted || gen != _seriesSearchGeneration || _searchQuery.trim().isEmpty) {
-          return;
+        final List<dynamic> ranked;
+        if (isMovies) {
+          final allMovies = await _service!.fetchVodStreams(categoryId: 'all');
+          if (!mounted || gen != _globalSearchGeneration || _searchQuery.trim().isEmpty) {
+            return;
+          }
+          ranked = _filterVodListGlobally(
+            allMovies,
+            _searchQuery.trim(),
+            restrictedCatIds: _globalSearchRestrictedCategoryIds(),
+          );
+        } else {
+          final allSeries = await _service!.fetchSeries(categoryId: 'all');
+          if (!mounted || gen != _globalSearchGeneration || _searchQuery.trim().isEmpty) {
+            return;
+          }
+          ranked = _filterSeriesListGlobally(
+            allSeries,
+            _searchQuery.trim(),
+            restrictedCatIds: _globalSearchRestrictedCategoryIds(),
+          );
         }
-        final ranked = _filterSeriesListGlobally(
-          allSeries,
-          _searchQuery.trim(),
-          restrictedCatIds: _restrictedCategoryIds(),
-        );
+        _invalidateMemoizedFilter();
         setState(() {
-          _globalSeriesSearchResults = ranked;
-          _isGlobalSeriesSearching = false;
+          _globalCatalogSearchResults = ranked;
+          _isGlobalCatalogSearching = false;
+          _globalSearchError = null;
         });
+        _flushPendingGridFocus();
       } catch (_) {
-        if (!mounted || gen != _seriesSearchGeneration) return;
+        if (!mounted || gen != _globalSearchGeneration) return;
         setState(() {
-          _isGlobalSeriesSearching = false;
+          _isGlobalCatalogSearching = false;
+          _globalSearchError = 'Exibindo resultados parciais em cache';
         });
+        _flushPendingGridFocus();
       }
     });
   }
@@ -926,7 +1021,7 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     if (!_pendingFocusGrid) return;
     _pendingFocusGrid = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_isItemsLoading) {
+      if (mounted && !_isItemsLoading && !(_isGlobalCatalogSearching && _filteredItems.isEmpty)) {
         _focusContentGridFirstItem();
       }
     });
@@ -976,7 +1071,7 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
 
   void _focusContentGridFirstItem({int retries = 2}) {
     if (!mounted) return;
-    if (_isItemsLoading) {
+    if (_isItemsLoading || (_isGlobalCatalogSearching && _filteredItems.isEmpty)) {
       _pendingFocusGrid = true;
       return;
     }
@@ -1088,14 +1183,14 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
   List<dynamic> get _filteredItems {
     final trimmedQ = _searchQuery.trim();
     final restrictionSig = _buildRestrictionSignature();
-    final usingGlobalSeries =
-        _currentType == XtreamCatalogType.series &&
+    final usingGlobalSearch =
+        _supportsGlobalTabSearch &&
         trimmedQ.isNotEmpty &&
-        _globalSeriesSearchResults != null;
+        _globalCatalogSearchResults != null;
 
     if (_memoFilteredItems != null &&
         identical(_memoSourceItems, _currentItems) &&
-        identical(_memoGlobalSeries, _globalSeriesSearchResults) &&
+        identical(_memoGlobalSearchResults, _globalCatalogSearchResults) &&
         _memoQuery == _searchQuery &&
         _memoCatId == _selectedCategoryId &&
         _memoRestrictionSig == restrictionSig) {
@@ -1103,8 +1198,8 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     }
 
     late final List<dynamic> computed;
-    if (usingGlobalSeries) {
-      computed = _globalSeriesSearchResults!;
+    if (usingGlobalSearch) {
+      computed = _globalCatalogSearchResults!;
     } else {
       final hidden = _currentType == XtreamCatalogType.live
           ? HiddenCategoriesService.instance.getHiddenCategories(_accountKey)
@@ -1126,7 +1221,7 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
       if (trimmedQ.isEmpty) {
         computed = items;
       } else {
-        final q = SeriesIdentityVerifier.stripDiacritics(trimmedQ).toLowerCase();
+        final q = _normalizeSearchText(trimmedQ);
         computed = items.where((item) {
           final String name;
           if (item is XtreamLiveStream) {
@@ -1138,15 +1233,13 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
           } else {
             return false;
           }
-          return SeriesIdentityVerifier.stripDiacritics(name)
-              .toLowerCase()
-              .contains(q);
+          return _normalizeSearchText(name).contains(q);
         }).toList();
       }
     }
 
     _memoSourceItems = _currentItems;
-    _memoGlobalSeries = _globalSeriesSearchResults;
+    _memoGlobalSearchResults = _globalCatalogSearchResults;
     _memoQuery = _searchQuery;
     _memoCatId = _selectedCategoryId;
     _memoRestrictionSig = restrictionSig;
@@ -1792,7 +1885,19 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
                     tooltip: 'Atualizar',
                     icon: Icon(Icons.refresh_rounded, color: _accentColor),
                     onPressed: () {
+                      _globalSearchDebounce?.cancel();
+                      _globalSearchGeneration++;
                       _service?.clearCache();
+                      if (_searchQuery.trim().isNotEmpty) {
+                        _searchController.clear();
+                        setState(() {
+                          _searchQuery = '';
+                          _globalCatalogSearchResults = null;
+                          _isGlobalCatalogSearching = false;
+                          _globalSearchError = null;
+                          _categoryBeforeGlobalSearch = null;
+                        });
+                      }
                       _loadCategories(forceRefresh: true);
                     },
                   ),
@@ -1865,6 +1970,11 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
                             categories: _visibleCategories,
                             selectedCategoryId: _selectedCategoryId,
                             searchQuery: _searchQuery,
+                            searchHint: _currentType == XtreamCatalogType.movies
+                                ? 'Buscar em todos os filmes...'
+                                : (_currentType == XtreamCatalogType.series
+                                    ? 'Buscar em todas as séries...'
+                                    : 'Buscar...'),
                             searchController: _searchController,
                             onCategoryFocused: (catId) {
                               _focusedCategoryId = catId;
@@ -1876,18 +1986,20 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
                               final hadSearch = _searchQuery.isNotEmpty ||
                                   _searchController.text.isNotEmpty;
                               if (_selectedCategoryId != catId || hadSearch) {
-                                _seriesSearchDebounce?.cancel();
-                                _seriesSearchGeneration++;
+                                _globalSearchDebounce?.cancel();
+                                _globalSearchGeneration++;
                                 if (hadSearch) {
                                   _searchController.clear();
                                 }
                                 _lastFocusedLiveChannelNode = null;
                                 _resetContentScrollToTop();
+                                _invalidateMemoizedFilter();
                                 setState(() {
                                   _searchQuery = '';
-                                  _globalSeriesSearchResults = null;
-                                  _isGlobalSeriesSearching = false;
-                                  _categoryBeforeSeriesSearch = null;
+                                  _globalCatalogSearchResults = null;
+                                  _isGlobalCatalogSearching = false;
+                                  _globalSearchError = null;
+                                  _categoryBeforeGlobalSearch = null;
                                   _selectedCategoryId = catId;
                                   _focusedCategoryId = catId;
                                 });
@@ -2405,20 +2517,102 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
     );
   }
 
+  Widget _buildGlobalSearchHeader(int resultCount) {
+    final isMovies = _currentType == XtreamCatalogType.movies;
+    final scopeLabel = isMovies ? 'todos os filmes' : 'todas as séries';
+    return Container(
+      key: const Key('catalog_global_search_header'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: const BoxDecoration(
+        color: Color(0xFF0C1726),
+        border: Border(
+          bottom: BorderSide(color: Color(0xFF1A2A40), width: 1),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.search_rounded, size: 16, color: _accentColor),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _isGlobalCatalogSearching
+                  ? 'Buscando em $scopeLabel...'
+                  : 'Resultados da busca em $scopeLabel ($resultCount)',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFFF0F4F8),
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          if (_isGlobalCatalogSearching) ...[
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                valueColor: AlwaysStoppedAnimation<Color>(_accentColor),
+              ),
+            ),
+          ] else if (_globalSearchError != null) ...[
+            const SizedBox(width: 8),
+            Text(
+              _globalSearchError!,
+              style: const TextStyle(
+                color: Color(0xFFFFB74D),
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildMainContent() {
     final items = _filteredItems;
-    if (_isItemsLoading || (_isGlobalSeriesSearching && items.isEmpty)) {
-      return Center(
-        child: CircularProgressIndicator(
-          valueColor: AlwaysStoppedAnimation<Color>(_accentColor),
-        ),
+    final showGlobalSearchHeader =
+        _supportsGlobalTabSearch && _searchQuery.trim().isNotEmpty;
+
+    if (_isItemsLoading || (_isGlobalCatalogSearching && items.isEmpty)) {
+      return Column(
+        children: [
+          if (showGlobalSearchHeader) _buildGlobalSearchHeader(0),
+          Expanded(
+            child: Center(
+              child: CircularProgressIndicator(
+                valueColor: AlwaysStoppedAnimation<Color>(_accentColor),
+              ),
+            ),
+          ),
+        ],
       );
     }
     if (_itemsError != null) {
       return _buildItemsError();
     }
     if (items.isEmpty) {
+      if (showGlobalSearchHeader) {
+        return Column(
+          children: [
+            _buildGlobalSearchHeader(0),
+            Expanded(child: _buildEmptyState()),
+          ],
+        );
+      }
       return _buildEmptyState();
+    }
+    if (showGlobalSearchHeader) {
+      return Column(
+        children: [
+          _buildGlobalSearchHeader(items.length),
+          Expanded(child: _buildCatalogGrid(items)),
+        ],
+      );
     }
     return _buildCatalogGrid(items);
   }
@@ -2567,6 +2761,13 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
 
   Widget _buildEmptyState() {
     final hasSearch = _searchQuery.trim().isNotEmpty;
+    final isGlobalTab = _supportsGlobalTabSearch;
+    final emptySearchTitle = isGlobalTab
+        ? 'Nenhum resultado para "$_searchQuery"'
+        : 'Nenhum item encontrado para "$_searchQuery"';
+    final emptySearchSubtitle = isGlobalTab
+        ? 'A busca foi feita em ${_currentType == XtreamCatalogType.movies ? "todos os filmes" : "todas as séries"}. Verifique a ortografia ou tente outras palavras-chave.'
+        : 'Verifique a ortografia ou selecione a categoria "Todas" na barra lateral para buscar em todo o catálogo.';
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24.0),
@@ -2581,16 +2782,14 @@ class _XtreamCatalogScreenState extends State<XtreamCatalogScreen>
             ),
             const SizedBox(height: 14),
             Text(
-              hasSearch
-                  ? 'Nenhum item encontrado para "$_searchQuery"'
-                  : 'Nenhum item encontrado em "$_title"',
+              hasSearch ? emptySearchTitle : 'Nenhum item encontrado em "$_title"',
               textAlign: TextAlign.center,
               style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: Color(0xFFF0F4F8)),
             ),
             const SizedBox(height: 6),
             Text(
               hasSearch
-                  ? 'Verifique a ortografia ou selecione a categoria "Todas" na barra lateral para buscar em todo o catálogo.'
+                  ? emptySearchSubtitle
                   : 'A categoria selecionada não possui registros no servidor.',
               textAlign: TextAlign.center,
               style: const TextStyle(fontSize: 13, color: Color(0xFF8A99AD)),
