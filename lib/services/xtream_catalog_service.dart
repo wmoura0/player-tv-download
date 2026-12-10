@@ -71,6 +71,7 @@ class XtreamCatalogService extends ChangeNotifier {
   final bool _ownsClient;
 
   int _cacheGeneration = 0;
+  final Map<String, Future<List<XtreamVodStream>>> _inFlightVodFetches = {};
   final Map<String, Future<List<XtreamSeriesItem>>> _inFlightSeriesFetches = {};
   final Map<String, Future<SeriesInfoFetchResult>> _inFlightSeriesInfoFetches = {};
 
@@ -138,6 +139,7 @@ class XtreamCatalogService extends ChangeNotifier {
   @override
   void dispose() {
     _cacheGeneration++;
+    _inFlightVodFetches.clear();
     _inFlightSeriesFetches.clear();
     _inFlightSeriesInfoFetches.clear();
     if (_ownsClient) {
@@ -321,6 +323,23 @@ class XtreamCatalogService extends ChangeNotifier {
     return _vodStreamsCache[categoryId];
   }
 
+  /// Retorna a união deduplicada (por [streamId]) de todos os filmes atualmente em cache de memória.
+  /// Não realiza nenhuma chamada de rede.
+  List<XtreamVodStream> getAllCachedVodUnionSync() {
+    if (_vodStreamsCache.containsKey('all')) {
+      return List<XtreamVodStream>.unmodifiable(_vodStreamsCache['all']!);
+    }
+    final byId = <int, XtreamVodStream>{};
+    for (final list in _vodStreamsCache.values) {
+      for (final item in list) {
+        if (item.streamId > 0) {
+          byId.putIfAbsent(item.streamId, () => item);
+        }
+      }
+    }
+    return byId.values.toList(growable: false);
+  }
+
   /// Retorna séries em cache de memória (síncrono)
   List<XtreamSeriesItem>? getCachedSeriesSync(String categoryId) {
     return _seriesCache[categoryId];
@@ -462,6 +481,7 @@ class XtreamCatalogService extends ChangeNotifier {
   /// Limpa o cache da sessão em memória.
   void clearCache() {
     _cacheGeneration++;
+    _inFlightVodFetches.clear();
     _inFlightSeriesFetches.clear();
     _inFlightSeriesInfoFetches.clear();
     _liveCategoriesCache = null;
@@ -876,19 +896,49 @@ class XtreamCatalogService extends ChangeNotifier {
   }
 
   /// Consulta os filmes (`action=get_vod_streams`).
+  /// Deduplica chamadas simultâneas (in-flight) e protege contra gravações de gerações obsoletas.
   Future<List<XtreamVodStream>> fetchVodStreams({
     String? categoryId,
     bool forceRefresh = false,
   }) async {
     final cacheKey = (categoryId == null || categoryId.isEmpty) ? 'all' : categoryId;
 
-    // 1. Verificação em memória
+    // 1. Verificação em memória (caminho rápido)
     if (!forceRefresh && _vodStreamsCache.containsKey(cacheKey)) {
       final cached = _vodStreamsCache[cacheKey]!;
       debugPrint('[CATALOG][MOVIES] [CACHE HIT MEMORY] cat: $cacheKey -> ${cached.length} filmes');
       return cached;
     }
 
+    // Deduplicação de requisições simultâneas (especialmente importante para category_id=all na busca global)
+    final inFlightKey = '$cacheKey|$forceRefresh';
+    final existing = _inFlightVodFetches[inFlightKey];
+    if (existing != null) {
+      debugPrint('[CATALOG][MOVIES] [DEDUP IN-FLIGHT] Reaproveitando requisição ativa para cat: $cacheKey');
+      return existing;
+    }
+
+    final expectedGen = _cacheGeneration;
+    final future = _fetchVodStreamsImpl(
+      cacheKey: cacheKey,
+      forceRefresh: forceRefresh,
+      expectedGen: expectedGen,
+    );
+    _inFlightVodFetches[inFlightKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightVodFetches[inFlightKey], future)) {
+        _inFlightVodFetches.remove(inFlightKey);
+      }
+    }
+  }
+
+  Future<List<XtreamVodStream>> _fetchVodStreamsImpl({
+    required String cacheKey,
+    required bool forceRefresh,
+    required int expectedGen,
+  }) async {
     // 2. Verificação em disco (específica por categoria ou geral)
     if (!forceRefresh) {
       if (cacheKey != 'all') {
@@ -897,8 +947,10 @@ class XtreamCatalogService extends ChangeNotifier {
           final movies = diskCat
               .map((item) => XtreamVodStream.fromJson(item as Map<String, dynamic>))
               .toList();
-          _vodStreamsCache[cacheKey] = movies;
-          _enforceMemoryLimit(_vodStreamsCache);
+          if (expectedGen == _cacheGeneration) {
+            _vodStreamsCache[cacheKey] = movies;
+            _enforceMemoryLimit(_vodStreamsCache);
+          }
           debugPrint('[CATALOG][MOVIES] [CACHE HIT DISK] cat: $cacheKey -> ${movies.length} filmes');
           return movies;
         }
@@ -912,7 +964,9 @@ class XtreamCatalogService extends ChangeNotifier {
               : diskAll
                   .map((item) => XtreamVodStream.fromJson(item as Map<String, dynamic>))
                   .toList();
-          _vodStreamsCache['all'] = allMovies;
+          if (expectedGen == _cacheGeneration) {
+            _vodStreamsCache['all'] = allMovies;
+          }
           debugPrint('[CATALOG][MOVIES] [CACHE HIT DISK] get_vod_streams all -> ${allMovies.length} filmes');
           return allMovies;
         }
@@ -938,7 +992,9 @@ class XtreamCatalogService extends ChangeNotifier {
     } catch (e) {
       // Se houver falha de rede/timeout mas tínhamos cache em memória ou disco,
       // preserva o cache existente sem quebrar a tela (Stale-While-Revalidate fallback)
-      if (_vodStreamsCache.containsKey(cacheKey) && _vodStreamsCache[cacheKey]!.isNotEmpty) {
+      if (expectedGen == _cacheGeneration &&
+          _vodStreamsCache.containsKey(cacheKey) &&
+          _vodStreamsCache[cacheKey]!.isNotEmpty) {
         debugPrint('[CATALOG][MOVIES] Falha na rede para cat $cacheKey. Mantendo dados em cache: $e');
         return _vodStreamsCache[cacheKey]!;
       }
@@ -949,8 +1005,10 @@ class XtreamCatalogService extends ChangeNotifier {
         final movies = diskFallback
             .map((item) => XtreamVodStream.fromJson(item as Map<String, dynamic>))
             .toList();
-        _vodStreamsCache[cacheKey] = movies;
-        _enforceMemoryLimit(_vodStreamsCache);
+        if (expectedGen == _cacheGeneration) {
+          _vodStreamsCache[cacheKey] = movies;
+          _enforceMemoryLimit(_vodStreamsCache);
+        }
         debugPrint('[CATALOG][MOVIES] Falha na rede para cat $cacheKey. Recuperado do disco: $e');
         return movies;
       }
@@ -985,10 +1043,12 @@ class XtreamCatalogService extends ChangeNotifier {
         '${filtered.length} filmes retornados em ${swNet.elapsedMilliseconds}ms (parse: ${swMap.elapsedMilliseconds}ms)',
       );
 
-      _vodStreamsCache[cacheKey] = filtered;
-      _enforceMemoryLimit(_vodStreamsCache);
-      await _writeDiskCache('vod_cat_$cacheKey', filtered.map((s) => s.toJson()).toList());
-      _pruneDiskCache('vod_cat_');
+      if (expectedGen == _cacheGeneration) {
+        _vodStreamsCache[cacheKey] = filtered;
+        _enforceMemoryLimit(_vodStreamsCache);
+        await _writeDiskCache('vod_cat_$cacheKey', filtered.map((s) => s.toJson()).toList());
+        _pruneDiskCache('vod_cat_');
+      }
       return filtered;
     }
 
@@ -999,13 +1059,15 @@ class XtreamCatalogService extends ChangeNotifier {
     );
 
     // 5. Atualização de Cache em Memória e Disco (para 'all')
-    _vodStreamsCache[cacheKey] = streams;
-    _enforceMemoryLimit(_vodStreamsCache);
+    if (expectedGen == _cacheGeneration) {
+      _vodStreamsCache[cacheKey] = streams;
+      _enforceMemoryLimit(_vodStreamsCache);
 
-    await _writeDiskCache('vod_streams_all', streams.map((s) => s.toJson()).toList());
-    final recent = getRecentCachedMovies(limit: 20);
-    if (recent.isNotEmpty) {
-      await _writeDiskCache('recent_movies', recent.map((m) => m.toJson()).toList());
+      await _writeDiskCache('vod_streams_all', streams.map((s) => s.toJson()).toList());
+      final recent = getRecentCachedMovies(limit: 20);
+      if (recent.isNotEmpty) {
+        await _writeDiskCache('recent_movies', recent.map((m) => m.toJson()).toList());
+      }
     }
 
     return streams;

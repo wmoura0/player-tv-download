@@ -19,7 +19,7 @@ void main() {
   });
 
   tearDown(() {
-    DeviceUtils.setMockAppVersion(versionCode: 25, versionName: '1.2.22');
+    DeviceUtils.setMockAppVersion(versionCode: 26, versionName: '1.2.23');
   });
 
   group('HOTFIX P0 — BUG 1: Prevenção do Loop de Atualização OTA', () {

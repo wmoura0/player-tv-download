@@ -24,6 +24,10 @@ class VodPlayerScreen extends StatefulWidget {
   final Duration? initialPosition;
   final VideoPlayerController? testController;
   final XtreamCatalogService? catalogService;
+  final VideoPlayerController Function(Uri url, Map<String, String> headers)? controllerFactory;
+  final Duration? retryBackoffOverride;
+  final Duration? initTimeoutOverride;
+  final Duration? bufferingWatchdogOverride;
 
   const VodPlayerScreen({
     super.key,
@@ -33,6 +37,10 @@ class VodPlayerScreen extends StatefulWidget {
     this.initialPosition,
     this.testController,
     this.catalogService,
+    this.controllerFactory,
+    this.retryBackoffOverride,
+    this.initTimeoutOverride,
+    this.bufferingWatchdogOverride,
   });
 
   @override
@@ -66,6 +74,10 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
   bool _isHandlingError = false;
   bool _forceAwaitDispose = false;
   bool _isInitializingController = false;
+  bool _controllerInitStarted = false;
+  int _connectionAttempts = 0;
+  int _primaryTransientRetryCount = 0;
+  bool _watchdogRetryAttempted = false;
   bool _transient403RetryAttempted = false;
   bool _smartSourceConnectRetryAttempted = false;
   bool _autoSessionReloadAttempted = false;
@@ -296,14 +308,15 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
     }
   }
 
-  Future<void> _disposeCurrentController() async {
+  Future<void> _disposeCurrentController({bool forceAwait = false}) async {
     _postPlaySeekTimer?.cancel();
     _postPlaySeekTimer = null;
     _initialBufferingWatchdog?.cancel();
     _syncPipState(false);
     _isInitializingController = false;
-    final shouldAwaitDispose = _forceAwaitDispose;
+    final shouldAwaitDispose = _forceAwaitDispose || _controllerInitStarted || forceAwait;
     _forceAwaitDispose = false;
+    _controllerInitStarted = false;
     final oldController = _controller;
     _controller = null;
     if (oldController != null) {
@@ -322,7 +335,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       if (nativePlayerCreated) {
         try {
           await oldController.dispose().timeout(
-            const Duration(milliseconds: 600),
+            const Duration(milliseconds: 1500),
             onTimeout: () {},
           );
         } catch (_) {}
@@ -334,26 +347,58 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
     }
   }
 
-  Future<void> _initPlayer({bool isAutoSessionReload = false}) async {
+  List<String> _buildPrioritizedVodUrls(List<String> baseUrls) {
+    final cached = SmartSourceResolver.instance.getCachedVodSource(
+      _currentMovie.streamId,
+      catalogService: widget.catalogService,
+    );
+    final merged = <String>[];
+    void addUrl(String u) {
+      final trimmed = u.trim();
+      if (trimmed.isNotEmpty && !merged.contains(trimmed) && merged.length < 4) {
+        merged.add(trimmed);
+      }
+    }
+
+    if (cached != null) {
+      addUrl(cached);
+    }
+    for (final u in baseUrls) {
+      addUrl(u);
+    }
+    return merged;
+  }
+
+  Future<void> _initPlayer({
+    bool isAutoSessionReload = false,
+    bool forceRebuildUrls = false,
+  }) async {
     if (!isAutoSessionReload) {
       _autoSessionReloadAttempted = false;
+      _failedUrls.clear();
     }
     _resumptionTarget ??= widget.initialPosition;
     _seekAttempted = false;
     _smartSourceAttempted = false;
     _smartSourceStatusMessage = null;
+    _primaryTransientRetryCount = 0;
+    _watchdogRetryAttempted = false;
     _transient403RetryAttempted = false;
     _smartSourceConnectRetryAttempted = false;
     _smartSourceResolvedUrl = null;
     _isHandlingError = false;
     _currentUrlIndex = 0;
 
-    if ((_streamUrls.isEmpty || isAutoSessionReload) && widget.catalogService != null) {
-      _streamUrls = widget.catalogService!.buildVodStreamUrlsById(
+    if ((_streamUrls.isEmpty || isAutoSessionReload || forceRebuildUrls) &&
+        widget.catalogService != null) {
+      final rawUrls = widget.catalogService!.buildVodStreamUrlsById(
         _currentMovie.streamId,
         extension: _currentMovie.containerExtension,
         directSource: _currentMovie.directSource,
       );
+      _streamUrls = _buildPrioritizedVodUrls(rawUrls);
+    } else if (_streamUrls.isNotEmpty) {
+      _streamUrls = _buildPrioritizedVodUrls(_streamUrls);
     }
 
     debugPrint('[VOD PLAYER] Início de fluxo: streamId=${_currentMovie.streamId}, título="${_currentMovie.name}"');
@@ -370,7 +415,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
     await _connectToUrl(_streamUrls[_currentUrlIndex]);
   }
 
-  Future<void> _connectToUrl(String url) async {
+  Future<void> _connectToUrl(String url, {String? statusMessage}) async {
     final epoch = ++_connectionEpoch;
     _activeConnectionUrl = url;
     _isHandlingError = false;
@@ -379,36 +424,51 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
     _postPlaySeekFallbackDone = false;
     _wasControllerPlaying = false;
     await _disposeCurrentController();
-    if (!mounted || epoch != _connectionEpoch) return;
+    if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+
+    _connectionAttempts++;
+    _metrics.markConnectionAttempt(_connectionAttempts);
 
     setState(() {
       _isLoading = true;
       _errorMessage = null;
       _isBuffering = false;
+      if (statusMessage != null) {
+        _smartSourceStatusMessage = statusMessage;
+      }
     });
 
     final sanitizedUrl = UrlSanitizer.sanitize(url);
-    PlayerDiagnostics.log('REQUEST', 'Tipo=FILME, ID=${_currentMovie.streamId}, Nome="${_currentMovie.name}", Extensão="${_currentMovie.containerExtension}", Rota=${_currentUrlIndex + 1}/${_streamUrls.length}');
+    final timeoutDuration = widget.initTimeoutOverride ?? const Duration(seconds: 25);
+    PlayerDiagnostics.log('REQUEST', 'Tipo=FILME, ID=${_currentMovie.streamId}, Nome="${_currentMovie.name}", Extensão="${_currentMovie.containerExtension}", Rota=${_currentUrlIndex + 1}/${_streamUrls.length}, Tentativa=$_connectionAttempts');
     PlayerDiagnostics.log('MEDIA_ITEM', 'URL: $sanitizedUrl');
-    PlayerDiagnostics.log('PREPARE', 'Iniciando controller.initialize() [timeout=25s]');
+    PlayerDiagnostics.log('PREPARE', 'Iniciando controller.initialize() [timeout=${timeoutDuration.inSeconds}s]');
 
     final uri = Uri.parse(url);
-    final controller = VideoPlayerController.networkUrl(
-      uri,
-      videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
-      httpHeaders: const {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PlayerTV/1.0',
-      },
-    );
+    const headers = <String, String>{
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PlayerTV/1.0',
+    };
+    final controller = widget.controllerFactory != null
+        ? widget.controllerFactory!(uri, headers)
+        : VideoPlayerController.networkUrl(
+            uri,
+            videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+            httpHeaders: headers,
+          );
 
     _controller = controller;
     controller.addListener(_onControllerUpdate);
 
-    // Timeout de inicialização adequado para arquivos grandes de VOD (25 segundos)
-    const timeoutDuration = Duration(seconds: 25);
+    void disposeOrphanIfStale() {
+      controller.removeListener(_onControllerUpdate);
+      if (_controller != controller || !mounted || _isExiting) {
+        unawaited(controller.dispose().catchError((_) {}));
+      }
+    }
 
     try {
       _isInitializingController = true;
+      _controllerInitStarted = true;
       try {
         await controller.initialize().timeout(timeoutDuration);
       } finally {
@@ -417,7 +477,10 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
         }
       }
 
-      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
+      if (!mounted || epoch != _connectionEpoch || _controller != controller || _isExiting) {
+        disposeOrphanIfStale();
+        return;
+      }
 
       // Atualiza extensão real conectada para futuras retomadas na Home
       final pathPart = Uri.tryParse(url)?.path ?? url;
@@ -435,10 +498,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       final detectedDur = controller.value.duration;
       PlayerDiagnostics.log('STATE', 'STATE_READY | Duração: ${PlaybackProgressService.formatDuration(detectedDur)} | Resolução: ${controller.value.size.width.toInt()}x${controller.value.size.height.toInt()}');
 
-      // 1. Inicia watchdog de buffer inicial
-      _startInitialBufferingWatchdog(epoch);
-
-      // 2. Aplica seekTo ANTES de play() quando há retomada para evitar duplo buffering no ExoPlayer
+      // 1. Aplica seekTo ANTES de play() quando há retomada para evitar duplo buffering no ExoPlayer
       Duration effectiveTarget = Duration.zero;
       final effectiveInitialPos = _resumptionTarget ?? widget.initialPosition;
       if (effectiveInitialPos != null && effectiveInitialPos > Duration.zero) {
@@ -458,6 +518,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
             await controller.seekTo(target).timeout(const Duration(seconds: 6));
             debugPrint('[VOD PLAYER] [SEEK] seekTo concluído com sucesso para ${PlaybackProgressService.formatDuration(target)}.');
           } catch (seekError) {
+            _seekAttempted = false;
             debugPrint('[VOD PLAYER] [SEEK] Aviso: erro no seek inicial ($seekError). Reproduzindo do início.');
           } finally {
             _isSeekingToInitial = false;
@@ -465,11 +526,20 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
         }
       }
 
-      // 3. Aciona play() após posicionar o cursor inicial
-      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
+      // 2. Aciona play() após posicionar o cursor inicial
+      if (!mounted || epoch != _connectionEpoch || _controller != controller || _isExiting) {
+        disposeOrphanIfStale();
+        return;
+      }
       await controller.play();
-      if (!mounted || epoch != _connectionEpoch || _controller != controller) return;
+      if (!mounted || epoch != _connectionEpoch || _controller != controller || _isExiting) {
+        disposeOrphanIfStale();
+        return;
+      }
       PlayerDiagnostics.log('PLAY', 'controller.play() acionado (playWhenReady=true)');
+
+      // 3. Inicia watchdog de buffer inicial APÓS seekTo() + play() concluírem
+      _startInitialBufferingWatchdog(epoch);
 
       _syncPipState(true);
       DeviceUtils.setKeepScreenOn(true, force: true);
@@ -485,6 +555,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       if (mounted && epoch == _connectionEpoch && _controller == controller) {
         setState(() {
           _isLoading = false;
+          _smartSourceStatusMessage = null;
           _errorMessage = null;
         });
       }
@@ -492,12 +563,14 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       if (!mounted ||
           epoch != _connectionEpoch ||
           _controller != controller ||
-          _isHandlingError) {
+          _isHandlingError ||
+          _isExiting) {
+        disposeOrphanIfStale();
         return;
       }
       _isHandlingError = true;
-      _forceAwaitDispose = e is TimeoutException;
-      await _handleConnectionError(e, epoch: epoch);
+      _forceAwaitDispose = true;
+      await _handleConnectionError(e, epoch: epoch, failedUrl: url);
     }
   }
 
@@ -526,27 +599,32 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
     }
   }
 
-  Future<void> _handleConnectionError(Object e, {required int epoch}) async {
+  Future<void> _handleConnectionError(
+    Object e, {
+    required int epoch,
+    String? failedUrl,
+  }) async {
     if (!mounted || epoch != _connectionEpoch || _isExiting) return;
 
-    if (_activeConnectionUrl != null && _activeConnectionUrl!.isNotEmpty) {
-      _failedUrls.add(_activeConnectionUrl!);
-    }
-
+    final effectiveFailedUrl = failedUrl ?? _activeConnectionUrl;
     final quickDetails = PlayerDiagnostics.analyzeError(e);
 
     final isPluginUnavailable =
         e is UnimplementedError || e.toString().contains('MissingPluginException');
-    final isTimeout = e is TimeoutException ||
-        quickDetails.causeClass == 'TimeoutException' ||
-        quickDetails.shortUiMessage.contains('Timeout');
+    final isTimeout = e is TimeoutException || quickDetails.isTimeoutError;
     final isAuthOrForbidden = quickDetails.isAuthOrForbidden;
+    final isHttp401 = quickDetails.exoPlayerHttpStatus == 401 ||
+        quickDetails.probeHttpStatus == 401;
     final isHttp403 = quickDetails.exoPlayerHttpStatus == 403 ||
         quickDetails.probeHttpStatus == 403;
+    final isTransientPrimaryFailure =
+        isTimeout || quickDetails.isTransientStartupError;
 
     PlayerDiagnostics.logDiagnosticDetails(quickDetails);
 
     if (isPluginUnavailable) {
+      _controllerInitStarted = false;
+      _forceAwaitDispose = false;
       await _disposeCurrentController();
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
       _metrics.markError(quickDetails.shortUiMessage);
@@ -562,13 +640,51 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
     if (_smartSourceResolvedUrl != null &&
         !_smartSourceConnectRetryAttempted &&
         !_isExiting &&
-        quickDetails.exoPlayerHttpStatus != 401) {
+        !isHttp401) {
       _smartSourceConnectRetryAttempted = true;
-      await _disposeCurrentController();
-      await Future.delayed(const Duration(milliseconds: 700));
+      await _disposeCurrentController(forceAwait: true);
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 700));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
-      await _connectToUrl(_smartSourceResolvedUrl!);
+      await _connectToUrl(_smartSourceResolvedUrl!, statusMessage: 'Reconectando ao servidor...');
       return;
+    }
+
+    // Retry silencioso e automático na 1ª/2ª falha transitória (cold start DNS/TLS,
+    // SocketTimeout de 8s do ExoPlayer, 5xx, reset de socket, 403 de slot fechando)
+    // ANTES de invalidar a URL principal ou cascatear para extensões erradas.
+    if (_smartSourceResolvedUrl == null &&
+        !isHttp401 &&
+        isTransientPrimaryFailure &&
+        _primaryTransientRetryCount < 2 &&
+        !_isExiting &&
+        _streamUrls.isNotEmpty) {
+      _primaryTransientRetryCount++;
+      if (isHttp403) {
+        _transient403RetryAttempted = true;
+      }
+      final retryUrl = effectiveFailedUrl ??
+          _streamUrls[_currentUrlIndex.clamp(0, _streamUrls.length - 1)];
+      final backoff = widget.retryBackoffOverride ??
+          Duration(milliseconds: _primaryTransientRetryCount == 1 ? 600 : 1200);
+      PlayerDiagnostics.log(
+        'RETRY_PRIMARY',
+        'Retry automático #$_primaryTransientRetryCount na mesma rota após falha transitória: ${quickDetails.shortUiMessage}',
+      );
+      _metrics.markRecoveryStart(_primaryTransientRetryCount);
+      await _disposeCurrentController(forceAwait: true);
+      if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+      setState(() {
+        _isLoading = true;
+        _smartSourceStatusMessage = 'Reconectando ao servidor...';
+      });
+      await Future.delayed(backoff);
+      if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+      await _connectToUrl(retryUrl, statusMessage: 'Reconectando ao servidor...');
+      return;
+    }
+
+    if (effectiveFailedUrl != null && effectiveFailedUrl.isNotEmpty) {
+      _failedUrls.add(effectiveFailedUrl);
     }
 
     if (_smartSourceResolvedUrl == null &&
@@ -578,15 +694,14 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
         _streamUrls.isNotEmpty) {
       _transient403RetryAttempted = true;
       final retryUrl = _streamUrls[_currentUrlIndex.clamp(0, _streamUrls.length - 1)];
-      await _disposeCurrentController();
-      await Future.delayed(const Duration(milliseconds: 900));
+      await _disposeCurrentController(forceAwait: true);
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 900));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
-      await _connectToUrl(retryUrl);
+      await _connectToUrl(retryUrl, statusMessage: 'Reconectando ao servidor...');
       return;
     }
 
     final canTryAlternative = !isAuthOrForbidden &&
-        !isTimeout &&
         (_currentUrlIndex + 1 < _streamUrls.length);
 
     if (canTryAlternative) {
@@ -596,8 +711,8 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
         'Tentando rota de contingência index $_currentUrlIndex devido a erro: ${quickDetails.technicalSummary}',
       );
 
-      await _disposeCurrentController();
-      await Future.delayed(const Duration(milliseconds: 150));
+      await _disposeCurrentController(forceAwait: true);
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 150));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
 
       await _connectToUrl(_streamUrls[_currentUrlIndex]);
@@ -608,10 +723,9 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
     if (!_smartSourceAttempted &&
         widget.catalogService != null &&
         SettingsService.instance.enableSmartSource &&
-        !isAuthOrForbidden &&
-        !isTimeout) {
+        !isAuthOrForbidden) {
       _smartSourceAttempted = true;
-      await _disposeCurrentController();
+      await _disposeCurrentController(forceAwait: true);
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
 
       setState(() {
@@ -671,7 +785,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
 
         _smartSourceResolvedUrl = result.workingUrl;
         PlayerDiagnostics.log('SMART_SOURCE', 'Fonte VOD resolvida com sucesso: ${UrlSanitizer.sanitize(result.workingUrl!)}');
-        await Future.delayed(const Duration(milliseconds: 350));
+        await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 350));
         if (!mounted || epoch != _connectionEpoch || _isExiting) return;
         await _connectToUrl(result.workingUrl!);
         return;
@@ -680,10 +794,11 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       if (!_autoSessionReloadAttempted &&
           !_isExiting &&
           !isPluginUnavailable &&
-          quickDetails.exoPlayerHttpStatus != 401) {
+          !isHttp401 &&
+          _primaryTransientRetryCount == 0) {
         _autoSessionReloadAttempted = true;
-        await _disposeCurrentController();
-        await Future.delayed(const Duration(milliseconds: 500));
+        await _disposeCurrentController(forceAwait: true);
+        await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 500));
         if (!mounted || epoch != _connectionEpoch || _isExiting) return;
         await _initPlayer(isAutoSessionReload: true);
         return;
@@ -700,22 +815,22 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       return;
     }
 
-    await _disposeCurrentController();
+    await _disposeCurrentController(forceAwait: true);
     if (!mounted || epoch != _connectionEpoch || _isExiting) return;
 
     if (!_autoSessionReloadAttempted &&
         !_isExiting &&
         !isPluginUnavailable &&
-        !isTimeout &&
-        quickDetails.exoPlayerHttpStatus != 401) {
+        !isHttp401 &&
+        _primaryTransientRetryCount == 0) {
       _autoSessionReloadAttempted = true;
-      await Future.delayed(const Duration(milliseconds: 500));
+      await Future.delayed(widget.retryBackoffOverride ?? const Duration(milliseconds: 500));
       if (!mounted || epoch != _connectionEpoch || _isExiting) return;
       await _initPlayer(isAutoSessionReload: true);
       return;
     }
 
-    final probe = _streamUrls.isNotEmpty
+    final probe = (widget.controllerFactory == null && _streamUrls.isNotEmpty)
         ? await PlayerDiagnostics.probeStreamUrl(_streamUrls[_currentUrlIndex.clamp(0, _streamUrls.length - 1)])
         : const HttpProbeResult(elapsedMs: 0);
     if (!mounted || epoch != _connectionEpoch || _isExiting) return;
@@ -743,19 +858,30 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
 
   void _startInitialBufferingWatchdog(int epoch) {
     _initialBufferingWatchdog?.cancel();
-    _initialBufferingWatchdog = Timer(const Duration(seconds: 25), () {
-      if (!mounted || epoch != _connectionEpoch) return;
+    final watchdogTimeout = widget.bufferingWatchdogOverride ?? const Duration(seconds: 25);
+    _initialBufferingWatchdog = Timer(watchdogTimeout, () async {
+      if (!mounted || epoch != _connectionEpoch || _isExiting) return;
       final c = _controller;
       if (c != null &&
           !_metrics.hasFirstFrame &&
           (_isLoading || _isBuffering || (c.value.position <= Duration.zero && !c.value.isPlaying) || (_seekAttempted && c.value.isBuffering))) {
-        debugPrint('[VOD PLAYER WATCHDOG] Tempo limite de buffer inicial excedido (25s sem reprodução). Pos: ${c.value.position}, isPlaying: ${c.value.isPlaying}, isBuffering: ${c.value.isBuffering}');
+        debugPrint('[VOD PLAYER WATCHDOG] Tempo limite de buffer inicial excedido (${watchdogTimeout.inSeconds}s sem reprodução). Pos: ${c.value.position}, isPlaying: ${c.value.isPlaying}, isBuffering: ${c.value.isBuffering}');
         _initialBufferingWatchdog?.cancel();
-        _disposeCurrentController();
-        if (mounted && epoch == _connectionEpoch) {
+        if (!_watchdogRetryAttempted && _streamUrls.isNotEmpty) {
+          _watchdogRetryAttempted = true;
+          final retryUrl = _activeConnectionUrl ?? _streamUrls[_currentUrlIndex.clamp(0, _streamUrls.length - 1)];
+          _metrics.markRecoveryStart(_connectionAttempts + 1);
+          await _disposeCurrentController(forceAwait: true);
+          if (!mounted || epoch != _connectionEpoch || _isExiting) return;
+          await _connectToUrl(retryUrl, statusMessage: 'Reconectando ao servidor...');
+          return;
+        }
+        await _disposeCurrentController(forceAwait: true);
+        if (mounted && epoch == _connectionEpoch && !_isExiting) {
           setState(() {
             _isLoading = false;
             _isBuffering = false;
+            _smartSourceStatusMessage = null;
             _errorMessage = 'O fluxo de vídeo não iniciou a reprodução a tempo (tempo limite de buffer excedido). Tente novamente.';
           });
         }
@@ -785,24 +911,23 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
       PlayerDiagnostics.log('STATE', 'hasError=true, pos=${val.position}, isPlaying=${val.isPlaying}, isBuffering=${val.isBuffering}');
       _metrics.markError(details.shortUiMessage);
 
-      final isTimeout = details.causeClass == 'TimeoutException' || details.shortUiMessage.contains('Timeout');
-      final isAuthOrForbidden = details.isAuthOrForbidden;
-
-      if (!_isExiting && !isAuthOrForbidden && !isTimeout) {
-        if (_currentUrlIndex + 1 < _streamUrls.length) {
-          PlayerDiagnostics.log('RETRY_ROUTE', 'Erro assíncrono no controller do filme; tentando URL de contingência ${_currentUrlIndex + 1}.');
+      final isHttp401 = details.exoPlayerHttpStatus == 401 || details.probeHttpStatus == 401;
+      if (!_isExiting && !isHttp401) {
+        if (val.position > Duration.zero) {
+          _resumptionTarget = val.position;
         }
-        _handleConnectionError(errorDesc, epoch: _connectionEpoch);
+        _handleConnectionError(errorDesc, epoch: _connectionEpoch, failedUrl: _activeConnectionUrl);
         return;
       }
 
       _syncPipState(false);
       DeviceUtils.setKeepScreenOn(false);
-      unawaited(_disposeCurrentController());
+      unawaited(_disposeCurrentController(forceAwait: true));
       setState(() {
         _errorMessage = details.shortUiMessage;
         _isLoading = false;
         _isBuffering = false;
+        _smartSourceStatusMessage = null;
       });
     } else if (!val.isInitialized) {
       return;
@@ -926,7 +1051,7 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
         title: _currentMovie.name,
         coverUrl: _currentMovie.streamIcon,
         isSeriesEpisode: false,
-        loadingMessage: _smartSourceStatusMessage ?? 'Carregando filme...',
+        loadingMessage: _smartSourceStatusMessage ?? 'Conectando...',
         fitMode: _fitMode,
         onFitModeChanged: (mode) => setState(() => _fitMode = mode),
         onTogglePlayPause: _togglePlayPause,
@@ -940,9 +1065,11 @@ class _VodPlayerScreenState extends State<VodPlayerScreen>
           _currentUrlIndex = 0;
           _smartSourceAttempted = false;
           _smartSourceStatusMessage = null;
+          _primaryTransientRetryCount = 0;
+          _watchdogRetryAttempted = false;
           _failedUrls.clear();
           _resumptionTarget ??= widget.initialPosition;
-          _initPlayer();
+          _initPlayer(forceRebuildUrls: true);
         },
       ),
     );

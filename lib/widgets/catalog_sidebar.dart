@@ -23,6 +23,7 @@ class CatalogSidebar extends StatefulWidget {
   final bool isCompact;
   final bool isLoading;
   final String searchQuery;
+  final String searchHint;
   final ValueChanged<String>? onSearchChanged;
   final TextEditingController? searchController;
 
@@ -39,6 +40,7 @@ class CatalogSidebar extends StatefulWidget {
     required this.isCompact,
     this.isLoading = false,
     this.searchQuery = '',
+    this.searchHint = 'Buscar...',
     this.onSearchChanged,
     this.searchController,
   });
@@ -247,6 +249,7 @@ class CatalogSidebarState extends State<CatalogSidebar> {
                 key: _searchBarKey,
                 controller: widget.searchController,
                 query: widget.searchQuery,
+                hintText: widget.searchHint,
                 accentColor: widget.accentColor,
                 isCompact: widget.isCompact,
                 onChanged: widget.onSearchChanged!,
@@ -636,6 +639,7 @@ class _CategorySidebarItemState extends State<_CategorySidebarItem> {
 class _SidebarTvSearchBar extends StatefulWidget {
   final TextEditingController? controller;
   final String query;
+  final String hintText;
   final Color accentColor;
   final bool isCompact;
   final ValueChanged<String> onChanged;
@@ -646,6 +650,7 @@ class _SidebarTvSearchBar extends StatefulWidget {
     super.key,
     this.controller,
     required this.query,
+    this.hintText = 'Buscar...',
     required this.accentColor,
     required this.isCompact,
     required this.onChanged,
@@ -810,7 +815,7 @@ class _SidebarTvSearchBarState extends State<_SidebarTvSearchBar> {
                     fontSize: widget.isCompact ? 12 : 13,
                   ),
                   decoration: InputDecoration(
-                    hintText: _isFocused && !_isEditing ? 'Pressione OK' : 'Buscar...',
+                    hintText: _isFocused && !_isEditing ? 'Pressione OK' : widget.hintText,
                     hintStyle: TextStyle(
                       color: _isFocused && !_isEditing
                           ? widget.accentColor.withValues(alpha: 0.8)
@@ -822,7 +827,12 @@ class _SidebarTvSearchBarState extends State<_SidebarTvSearchBar> {
                     border: InputBorder.none,
                   ),
                   onChanged: widget.onChanged,
-                  onSubmitted: (_) => _stopEditing(),
+                  onSubmitted: (value) {
+                    if (value != widget.query) {
+                      widget.onChanged(value);
+                    }
+                    _stopEditing();
+                  },
                 ),
               ),
               if (_controller.text.isNotEmpty)

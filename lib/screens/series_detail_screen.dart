@@ -324,18 +324,32 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
     });
 
     try {
-      // Garantir favoritos carregados no cold start para refletir estado real e migração segura
+      // Inicia a consulta principal imediatamente (sem bloquear esperando favoritos ou nuvem)
+      final infoFuture = widget.catalogService.fetchSeriesInfoDetailed(
+        _currentSeries.seriesId,
+        forceRefresh: forceRefresh,
+        expectedSeriesName: _currentSeries.name,
+        expectedCoverUrl: _currentSeries.cover,
+      );
+
+      // Carrega favoritos em paralelo no cold start
       if (widget.accountKey.trim().isNotEmpty) {
-        await FavoritesService.instance.loadFavorites(widget.accountKey);
-        if (!mounted || gen != _loadGeneration) return;
-        _isFavorite = FavoritesService.instance.isFavorite(
-          scopeKey: widget.accountKey,
-          type: FavoriteType.series,
-          id: _currentSeries.seriesId.toString(),
+        unawaited(
+          FavoritesService.instance.loadFavorites(widget.accountKey).then((_) {
+            if (!mounted || gen != _loadGeneration) return;
+            final fav = FavoritesService.instance.isFavorite(
+              scopeKey: widget.accountKey,
+              type: FavoriteType.series,
+              id: _currentSeries.seriesId.toString(),
+            );
+            if (fav != _isFavorite) {
+              setState(() => _isFavorite = fav);
+            }
+          }).catchError((_) {}),
         );
       }
 
-      var syncCompletedInline = false;
+      var initialLocalLoadDone = false;
       var lateSyncPendingReload = false;
       final rawSyncFuture = widget.accountKey.trim().isNotEmpty
           ? CloudProgressSyncService.instance
@@ -343,36 +357,23 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
                 widget.accountKey,
                 progressService: _progressService,
               )
+              .timeout(const Duration(seconds: 3), onTimeout: () => false)
               .catchError((_) => false)
           : Future<bool>.value(false);
 
       unawaited(
         rawSyncFuture.then((changed) {
-          if (syncCompletedInline &&
-              changed &&
-              mounted &&
-              gen == _loadGeneration) {
-            if (_seriesInfo != null) {
-              unawaited(_reloadProgressFromLateSync(_seriesInfo!, gen));
-            } else {
-              lateSyncPendingReload = true;
-            }
+          if (!changed || !mounted || gen != _loadGeneration) return;
+          if (initialLocalLoadDone && _seriesInfo != null) {
+            unawaited(_reloadProgressFromLateSync(_seriesInfo!, gen));
+          } else {
+            lateSyncPendingReload = true;
           }
         }),
       );
 
-      final syncFuture = rawSyncFuture.timeout(
-        const Duration(seconds: 3),
-        onTimeout: () => false,
-      );
-
       // 1. Consulta estruturada com verificação estrita de identidade
-      var result = await widget.catalogService.fetchSeriesInfoDetailed(
-        _currentSeries.seriesId,
-        forceRefresh: forceRefresh,
-        expectedSeriesName: _currentSeries.name,
-        expectedCoverUrl: _currentSeries.cover,
-      );
+      var result = await infoFuture;
       if (!mounted || gen != _loadGeneration) return;
 
       if (!forceRefresh && result.fromCache && result.hasUsableEpisodes) {
@@ -404,12 +405,9 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
         return;
       }
 
-      await syncFuture;
-      syncCompletedInline = true;
-      if (!mounted || gen != _loadGeneration) return;
-
-      // Carregar progresso dos episódios antes de selecionar a temporada inicial
+      // Carregar progresso local dos episódios imediatamente (sem bloquear na nuvem)
       await _loadEpisodesProgress(info, expectedGen: gen);
+      initialLocalLoadDone = true;
       if (!mounted || gen != _loadGeneration) return;
 
       final preferredSeason = _primaryEpisode?.seasonNumber;
